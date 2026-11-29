@@ -78,29 +78,32 @@ jobs:
           $localEtag  = "${{ steps.local.outputs.etag }}"
           $manualTag  = "${{ inputs.tag }}"
 
+          # 注意：本步骤用 exit 0 退出，不用 return —— return 会带上非零退出码让 step 判失败
+          "manual_tag=" >> $env:GITHUB_OUTPUT
+
           # 手动指定了 tag → 跳过检测
           if ("${{ github.event_name }}" -eq "workflow_dispatch" -and $manualTag -ne "") {
             Write-Host "手动指定 tag: $manualTag"
             "go=true" >> $env:GITHUB_OUTPUT
             "manual_tag=$manualTag" >> $env:GITHUB_OUTPUT
-            return
+            exit 0
           }
 
           if ([string]::IsNullOrEmpty($remoteEtag)) {
             Write-Host "取不到远端 ETag，中止"
             "go=false" >> $env:GITHUB_OUTPUT
             "reason=取不到 MSIX 的 ETag" >> $env:GITHUB_OUTPUT
-            return
+            exit 0
           }
           if ($remoteEtag -eq $localEtag) {
             Write-Host "ETag 未变，无新版"
             "go=false" >> $env:GITHUB_OUTPUT
             "reason=ETag 未变（$remoteEtag），无新版" >> $env:GITHUB_OUTPUT
-            return
+            exit 0
           }
           Write-Host "ETag 变化：$localEtag -> $remoteEtag，继续下载 MSIX"
           "go=true" >> $env:GITHUB_OUTPUT
-          "manual_tag=" >> $env:GITHUB_OUTPUT
+          exit 0
 
       - name: 下载 MSIX
         if: steps.gate.outputs.go == 'true' && steps.gate.outputs.manual_tag == ''
@@ -193,12 +196,13 @@ jobs:
           $beVer   = "${{ steps.probe.outputs.be_ver }}"
           $etag    = "${{ steps.remote.outputs.etag }}"
 
+          # 注意：本步骤用 exit 0 退出，不用 return
           if ($go -ne "true") {
             $r = "${{ steps.gate.outputs.reason }}"
             Write-Host "不编译：$r"
             "build=false" >> $env:GITHUB_OUTPUT
             "reason=$r" >> $env:GITHUB_OUTPUT
-            return
+            exit 0
           }
 
           if ($manual -ne "") {
@@ -209,7 +213,7 @@ jobs:
             "fe_ver=" >> $env:GITHUB_OUTPUT
             "be_ver=" >> $env:GITHUB_OUTPUT
             "etag=$etag" >> $env:GITHUB_OUTPUT
-            return
+            exit 0
           }
 
           if ($tagOk -ne "true") {
@@ -221,7 +225,7 @@ jobs:
             "fe_ver=$feVer" >> $env:GITHUB_OUTPUT
             "be_ver=$beVer" >> $env:GITHUB_OUTPUT
             "etag=$etag" >> $env:GITHUB_OUTPUT
-            return
+            exit 0
           }
 
           $r = "前端 $feVer / 后端 $beVer / tag $tag 全部对上"

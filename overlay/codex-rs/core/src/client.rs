@@ -631,12 +631,17 @@ impl ModelClient {
             .read()
             .ok()
             .and_then(|registry| registry.get(prefix).cloned())?;
-        // 每次都按当前 slug 的前缀重设，不要判断「是否已经设过」。
-        // 早先版本在这里加了 `if override.is_none()` 守卫，导致第一次请求就把
-        // provider 钉死：同一会话里再换到别家的模型不生效，只有 fork 出的新会话
-        // （ModelClient 是新建的、override 为空）才能切。slug 不带 '/' 时上面已经
-        // 返回 None，走不到这里，所以不需要额外保护。
-        self.set_provider_override(Some(resolved));
+        let already = {
+            let current = self
+                .provider_override
+                .read()
+                .map(|guard| guard.is_some())
+                .unwrap_or(false);
+            current
+        };
+        if !already {
+            self.set_provider_override(Some(resolved));
+        }
         Some(bare.to_string())
     }
 

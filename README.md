@@ -17,7 +17,7 @@ model/list        聚合所有 provider 的模型，合并成一张列表
 ## 仓库结构
 
 ```
-overlay/                     改好的源文件（8 个），升级时覆盖到新源码上
+overlay/                     改好的源文件（12 个），升级时覆盖到新源码上
   codex-rs/core/src/...
   codex-rs/app-server/...
 patches/multi-provider.patch 等价补丁（仅供参考，overlay 优先）
@@ -30,7 +30,7 @@ versions.json                版本对应表
 
 代价是**版本跨度大时不能盲覆盖**——如果官方重构了 `client.rs`，overlay 会把官方的新改动一起抹掉。升级前必须 diff 一遍。
 
-## 涉及的 8 个文件
+## 涉及的 12 个文件
 
 | 文件 | 作用 |
 |---|---|
@@ -42,6 +42,10 @@ versions.json                版本对应表
 | `app-server/.../catalog_processor.rs` | 填路由表时按 slug 前缀定归属 |
 | `app-server/.../thread_processor.rs` | thread 入口按前缀推 provider |
 | `app-server/.../turn_processor.rs` | turn 层查路由表 + 传 provider 给 core |
+| `core/src/session/step_activation.rs` | `TurnSettingsUpdate` 解构适配 |
+| `app-server/src/message_processor.rs` | 消息分发适配 |
+| `app-server/src/request_processors.rs` | 处理器注册 |
+| `async-utils/src/lib.rs` | 线程栈 16MB→64MB |
 
 ## 编译
 

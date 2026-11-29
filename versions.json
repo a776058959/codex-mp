@@ -14,7 +14,7 @@
   "versions": [
     {
       "offlineVersion": "26.1120.6357.0",
-      "msixEtag": "\"0x8DF4A9FC2D1897A\"",
+      "msixEtag": "0xFAKE_1795969111171",
       "codexTag": "rust-v0.171.0-alpha.13.2",
       "kernelVersion": "codex-cli 0.171.0-alpha.13.2",
       "kernelSha256": "f31650e0ffe88fcbe0bf0227",

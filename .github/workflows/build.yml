@@ -57,6 +57,8 @@ jobs:
           $h = Invoke-WebRequest -Uri $env:MSIX_URL -Method Head -UseBasicParsing -TimeoutSec 60
           $etag = $h.Headers['ETag']
           if ($etag -is [array]) { $etag = $etag[0] }
+          # HTTP ETag 自带双引号（"0x8DF..."），去掉——否则插值进脚本会破坏语法
+          $etag = "$etag".Trim('"')
           Write-Host "远端 ETag: $etag"
           "etag=$etag" >> $env:GITHUB_OUTPUT
 
@@ -66,7 +68,7 @@ jobs:
         run: |
           $v = Get-Content versions.json -Raw | ConvertFrom-Json
           $last = $v.versions[-1]
-          $etag = $last.msixEtag
+          $etag = "$($last.msixEtag)".Trim('"')
           Write-Host "已知 ETag: $etag  (版本 $($last.offlineVersion))"
           "etag=$etag" >> $env:GITHUB_OUTPUT
 

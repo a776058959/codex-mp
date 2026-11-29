@@ -1,0 +1,215 @@
+name: build
+
+# 在 GitHub 上编译带多 provider 补丁的 codex.exe
+#
+# 两种触发：
+#   1. workflow_dispatch —— 手动指定 tag（首次验证用这个）
+#   2. schedule          —— 每天查 MSIX 有没有新版，有才编
+#
+# 产物：artifact「codex-mp-<tag>」内含 codex.exe + 校验信息
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'codex tag（如 rust-v0.171.0-alpha.13.2）'
+        required: true
+        default: 'rust-v0.171.0-alpha.13.2'
+      dry_run:
+        description: '只验证拉取+覆盖，不编译'
+        type: boolean
+        default: false
+  schedule:
+    # 每天 UTC 04:00 = 北京时间 12:00
+    - cron: '0 4 * * *'
+
+permissions:
+  contents: write
+
+jobs:
+  # ---------------------------------------------------------------
+  # 第一步：决定编不编
+  # ---------------------------------------------------------------
+  resolve:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+      should_build: ${{ steps.pick.outputs.should_build }}
+      reason: ${{ steps.pick.outputs.reason }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 手动指定 tag
+        if: github.event_name == 'workflow_dispatch'
+        id: manual
+        run: |
+          echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+          echo "reason=手动触发" >> "$GITHUB_OUTPUT"
+
+      - name: 定时检查官方有没有新版
+        if: github.event_name == 'schedule'
+        id: check
+        run: |
+          set -e
+          MSIX="https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix"
+          REMOTE_ETAG=$(curl -sSI "$MSIX" | tr -d '\r' | sed -n 's/^[Ee][Tt][Aa][Gg]: *//p' | head -1)
+          echo "远端 ETag: $REMOTE_ETAG"
+
+          # versions.json 最后一条的 etag / 版本
+          KNOWN_ETAG=$(jq -r '.versions[-1].msixEtag // ""' versions.json)
+          echo "已知 ETag: $KNOWN_ETAG"
+
+          if [ -n "$REMOTE_ETAG" ] && [ "$REMOTE_ETAG" != "$KNOWN_ETAG" ] && [ -n "$KNOWN_ETAG" ]; then
+            echo "检测到新版"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "reason=MSIX ETag 变化：$KNOWN_ETAG -> $REMOTE_ETAG" >> "$GITHUB_OUTPUT"
+            echo "etag=$REMOTE_ETAG" >> "$GITHUB_OUTPUT"
+            # tag 需要人工确认（MSIX 版本号与 codex tag 无官方对照）
+            echo "tag=" >> "$GITHUB_OUTPUT"
+          else
+            echo "无新版或无法判断"
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "reason=无新版（ETag 未变或缺失）" >> "$GITHUB_OUTPUT"
+            echo "tag=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 汇总
+        id: pick
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ steps.manual.outputs.tag }}" >> "$GITHUB_OUTPUT"
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "reason=手动触发" >> "$GITHUB_OUTPUT"
+          else
+            TAG="${{ steps.check.outputs.tag }}"
+            SB="${{ steps.check.outputs.should_build }}"
+            # 有新版本但没确定 tag 时，不自动编（避免猜错版本）
+            if [ "$SB" = "true" ] && [ -z "$TAG" ]; then
+              SB="false"
+              echo "检测到新版，但 MSIX 版本号与 codex tag 无自动对照，需手动指定 tag 后触发"
+            fi
+            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+            echo "should_build=$SB" >> "$GITHUB_OUTPUT"
+            echo "reason=${{ steps.check.outputs.reason }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 结果
+        run: |
+          echo "should_build: ${{ steps.pick.outputs.should_build }}"
+          echo "tag:          ${{ steps.pick.outputs.tag }}"
+          echo "reason:       ${{ steps.pick.outputs.reason }}"
+
+  # ---------------------------------------------------------------
+  # 第二步：编译
+  # ---------------------------------------------------------------
+  build:
+    needs: resolve
+    if: needs.resolve.outputs.should_build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 180
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 关闭 Windows 长路径限制问题
+        shell: pwsh
+        run: |
+          # codex 的 rusty_v8 子模块路径超过 260 字符
+          git config --global core.longpaths true
+          New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" `
+            -Name LongPathsEnabled -Value 1 -PropertyType DWORD -Force | Out-Null
+          Write-Host "longpaths 已开启"
+
+      - name: 检查 Rust 环境
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: 浅克隆指定 tag
+        shell: pwsh
+        run: |
+          $tag = "${{ needs.resolve.outputs.tag }}"
+          Write-Host "克隆 $tag"
+          git clone --depth 1 --branch $tag https://github.com/openai/codex.git src
+          if (-not (Test-Path "src/codex-rs")) { throw "克隆后没有 codex-rs 目录" }
+          Write-Host "克隆完成"
+
+      - name: 应用 overlay 并检查冲突
+        shell: pwsh
+        run: |
+          $overlay = "overlay"
+          $src = "src"
+          $conflict = @()
+
+          Get-ChildItem $overlay -Recurse -Filter *.rs | ForEach-Object {
+            $rel = $_.FullName.Substring((Resolve-Path $overlay).Path.Length).TrimStart('\','/')
+            $target = Join-Path $src $rel
+            if (-not (Test-Path (Split-Path -Parent $target))) {
+              $conflict += "目标目录不存在（上游可能重构了）: $rel"
+            }
+            Copy-Item $_.FullName $target -Force
+            Write-Host "  覆盖 $rel"
+          }
+
+          if ($conflict.Count -gt 0) {
+            $conflict | ForEach-Object { Write-Error $_ }
+            throw "overlay 与上游结构不匹配，停止编译"
+          }
+          Write-Host "overlay 覆盖完成"
+
+      - name: 干跑模式到此为止
+        if: inputs.dry_run
+        shell: pwsh
+        run: |
+          Write-Host "dry_run=true，跳过编译"
+          Write-Host "已确认：克隆成功 + overlay 无冲突"
+
+      - name: 编译 codex-cli
+        if: ${{ !inputs.dry_run }}
+        shell: pwsh
+        working-directory: src/codex-rs
+        run: |
+          # LTO 会让产物在部分机器上 STATUS_STACK_BUFFER_OVERRUN 崩溃
+          $env:CARGO_PROFILE_RELEASE_LTO = "false"
+          $env:CARGO_NET_OFFLINE = "false"
+          Write-Host "开始编译（预计 40-90 分钟）"
+          cargo build --release -p codex-cli 2>&1 | Tee-Object -FilePath ../build.log
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "=== 编译失败，最后 60 行 ==="
+            Get-Content ../build.log -Tail 60
+            throw "cargo build 失败"
+          }
+
+      - name: 校验产物
+        if: ${{ !inputs.dry_run }}
+        shell: pwsh
+        run: |
+          $exe = "src/codex-rs/target/release/codex.exe"
+          if (-not (Test-Path $exe)) { throw "产物不存在: $exe" }
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          $size = (Get-Item $exe).Length
+          $ver  = & $exe --version
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Copy-Item $exe out/codex.exe
+          @{
+            tag          = "${{ needs.resolve.outputs.tag }}"
+            kernelVersion = $ver
+            sha256       = $hash
+            bytes        = $size
+            builtAt      = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            runId        = "${{ github.run_id }}"
+          } | ConvertTo-Json | Set-Content out/build-info.json
+          Write-Host "版本: $ver"
+          Write-Host "大小: $size 字节"
+          Write-Host "SHA256: $hash"
+
+      - name: 上传产物
+        if: ${{ !inputs.dry_run }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-mp-${{ needs.resolve.outputs.tag }}
+          path: out/
+          retention-days: 90
+          if-no-files-found: error

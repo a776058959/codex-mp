@@ -2,19 +2,22 @@ name: build
 
 # 在 GitHub 上编译带多 provider 补丁的 codex.exe
 #
-# 两种触发：
-#   1. workflow_dispatch —— 手动指定 tag（首次验证用这个）
-#   2. schedule          —— 每天查 MSIX 有没有新版，有才编
+# 全自动流程（schedule 触发）：
+#   1. HEAD 官方 MSIX 取 ETag，和 versions.json 最后一条对比
+#   2. ETag 没变 → 直接结束，不下载不编译
+#   3. ETag 变了 → 下 MSIX，解出前端版本(AppxManifest)与后端版本(codex.exe --version)
+#   4. 用后端版本拼 codex tag，验证该 tag 在 openai/codex 真实存在
+#   5. 前后端版本都能对上 → 编译；任一不通过 → 报告卡在哪一步并结束
 #
-# 产物：artifact「codex-mp-<tag>」内含 codex.exe + 校验信息
+# 手动触发可跳过检测直接编指定 tag（用于验证或补编）。
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'codex tag（如 rust-v0.171.0-alpha.13.2）'
-        required: true
-        default: 'rust-v0.171.0-alpha.13.2'
+        description: 'codex tag（留空则走自动检测）'
+        required: false
+        default: ''
       dry_run:
         description: '只验证拉取+覆盖，不编译'
         type: boolean
@@ -26,93 +29,237 @@ on:
 permissions:
   contents: write
 
+env:
+  MSIX_URL: https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix
+
 jobs:
   # ---------------------------------------------------------------
-  # 第一步：决定编不编
+  # 第一步：决定编不编。要跑 codex.exe 读版本，所以必须在 Windows 上
   # ---------------------------------------------------------------
   resolve:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
+    timeout-minutes: 30
     outputs:
-      tag: ${{ steps.pick.outputs.tag }}
-      should_build: ${{ steps.pick.outputs.should_build }}
-      reason: ${{ steps.pick.outputs.reason }}
+      tag:     ${{ steps.decide.outputs.tag }}
+      build:   ${{ steps.decide.outputs.build }}
+      reason:  ${{ steps.decide.outputs.reason }}
+      fe_ver:  ${{ steps.decide.outputs.fe_ver }}
+      be_ver:  ${{ steps.decide.outputs.be_ver }}
+      etag:    ${{ steps.decide.outputs.etag }}
+
     steps:
       - uses: actions/checkout@v4
 
-      - name: 手动指定 tag
-        if: github.event_name == 'workflow_dispatch'
-        id: manual
+      - name: 远端 ETag
+        id: remote
+        shell: pwsh
         run: |
-          echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
-          echo "should_build=true" >> "$GITHUB_OUTPUT"
-          echo "reason=手动触发" >> "$GITHUB_OUTPUT"
+          $h = Invoke-WebRequest -Uri $env:MSIX_URL -Method Head -UseBasicParsing -TimeoutSec 60
+          $etag = $h.Headers['ETag']
+          if ($etag -is [array]) { $etag = $etag[0] }
+          Write-Host "远端 ETag: $etag"
+          "etag=$etag" >> $env:GITHUB_OUTPUT
 
-      - name: 定时检查官方有没有新版
-        if: github.event_name == 'schedule'
-        id: check
+      - name: 本地已知 ETag
+        id: local
+        shell: pwsh
         run: |
-          set -e
-          MSIX="https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix"
-          REMOTE_ETAG=$(curl -sSI "$MSIX" | tr -d '\r' | sed -n 's/^[Ee][Tt][Aa][Gg]: *//p' | head -1)
-          echo "远端 ETag: $REMOTE_ETAG"
+          $v = Get-Content versions.json -Raw | ConvertFrom-Json
+          $last = $v.versions[-1]
+          $etag = $last.msixEtag
+          Write-Host "已知 ETag: $etag  (版本 $($last.offlineVersion))"
+          "etag=$etag" >> $env:GITHUB_OUTPUT
 
-          # versions.json 最后一条的 etag / 版本
-          KNOWN_ETAG=$(jq -r '.versions[-1].msixEtag // ""' versions.json)
-          echo "已知 ETag: $KNOWN_ETAG"
+      - name: 判断是否需要继续
+        id: gate
+        shell: pwsh
+        run: |
+          $remoteEtag = "${{ steps.remote.outputs.etag }}"
+          $localEtag  = "${{ steps.local.outputs.etag }}"
+          $manualTag  = "${{ inputs.tag }}"
 
-          if [ -n "$REMOTE_ETAG" ] && [ "$REMOTE_ETAG" != "$KNOWN_ETAG" ] && [ -n "$KNOWN_ETAG" ]; then
-            echo "检测到新版"
-            echo "should_build=true" >> "$GITHUB_OUTPUT"
-            echo "reason=MSIX ETag 变化：$KNOWN_ETAG -> $REMOTE_ETAG" >> "$GITHUB_OUTPUT"
-            echo "etag=$REMOTE_ETAG" >> "$GITHUB_OUTPUT"
-            # tag 需要人工确认（MSIX 版本号与 codex tag 无官方对照）
-            echo "tag=" >> "$GITHUB_OUTPUT"
-          else
-            echo "无新版或无法判断"
-            echo "should_build=false" >> "$GITHUB_OUTPUT"
-            echo "reason=无新版（ETag 未变或缺失）" >> "$GITHUB_OUTPUT"
-            echo "tag=" >> "$GITHUB_OUTPUT"
-          fi
+          # 手动指定了 tag → 跳过检测
+          if ("${{ github.event_name }}" -eq "workflow_dispatch" -and $manualTag -ne "") {
+            Write-Host "手动指定 tag: $manualTag"
+            "go=true" >> $env:GITHUB_OUTPUT
+            "manual_tag=$manualTag" >> $env:GITHUB_OUTPUT
+            return
+          }
+
+          if ([string]::IsNullOrEmpty($remoteEtag)) {
+            Write-Host "取不到远端 ETag，中止"
+            "go=false" >> $env:GITHUB_OUTPUT
+            "reason=取不到 MSIX 的 ETag" >> $env:GITHUB_OUTPUT
+            return
+          }
+          if ($remoteEtag -eq $localEtag) {
+            Write-Host "ETag 未变，无新版"
+            "go=false" >> $env:GITHUB_OUTPUT
+            "reason=ETag 未变（$remoteEtag），无新版" >> $env:GITHUB_OUTPUT
+            return
+          }
+          Write-Host "ETag 变化：$localEtag -> $remoteEtag，继续下载 MSIX"
+          "go=true" >> $env:GITHUB_OUTPUT
+          "manual_tag=" >> $env:GITHUB_OUTPUT
+
+      - name: 下载 MSIX
+        if: steps.gate.outputs.go == 'true' && steps.gate.outputs.manual_tag == ''
+        shell: pwsh
+        run: |
+          Write-Host "下载 $env:MSIX_URL"
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          Invoke-WebRequest -Uri $env:MSIX_URL -OutFile pkg.msix -UseBasicParsing -TimeoutSec 1200
+          $sw.Stop()
+          $mb = [math]::Round((Get-Item pkg.msix).Length / 1MB, 1)
+          Write-Host "下载完成: $mb MB, 耗时 $([math]::Round($sw.Elapsed.TotalSeconds)) 秒"
+
+      - name: 解包读前后端版本
+        if: steps.gate.outputs.go == 'true' && steps.gate.outputs.manual_tag == ''
+        id: probe
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead("$PWD/pkg.msix")
+
+          # 前端版本：AppxManifest.xml 里的 <Identity Version="...">
+          $manifest = $zip.Entries | Where-Object { $_.Name -eq 'AppxManifest.xml' } | Select-Object -First 1
+          if (-not $manifest) { $zip.Dispose(); throw "MSIX 里找不到 AppxManifest.xml" }
+          $sr = New-Object System.IO.StreamReader($manifest.Open())
+          $xml = $sr.ReadToEnd(); $sr.Close()
+          if ($xml -match 'Version="([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)"') {
+            $feVer = $Matches[1]
+          } else { $zip.Dispose(); throw "AppxManifest 里解析不到 Version" }
+          Write-Host "前端版本: $feVer"
+
+          # 后端：把 codex.exe 解出来
+          $exeEntry = $zip.Entries | Where-Object { $_.FullName -like '*/resources/codex.exe' } | Select-Object -First 1
+          if (-not $exeEntry) {
+            $names = ($zip.Entries | Where-Object { $_.Name -like '*codex*' } | Select-Object -First 8 | ForEach-Object { $_.FullName }) -join ', '
+            $zip.Dispose()
+            throw "MSIX 里找不到 codex.exe。含 codex 字样的条目：$names"
+          }
+          Write-Host "后端路径: $($exeEntry.FullName)"
+          New-Item -ItemType Directory -Force -Path probe | Out-Null
+          [System.IO.Compression.ZipFileExtensions]::ExtractToFile($exeEntry, "$PWD/probe/codex.exe", $true)
+          $zip.Dispose()
+
+          # 跑 --version
+          $out = & "$PWD/probe/codex.exe" --version 2>&1
+          Write-Host "codex.exe --version → $out"
+          if ($out -match '(\d+\.\d+\.\d+-alpha\.\d+)') {
+            $beVer = $Matches[1]
+          } elseif ($out -match '(\d+\.\d+\.\d+)') {
+            $beVer = $Matches[1]
+          } else {
+            throw "解析不出 codex.exe 版本号，原始输出：$out"
+          }
+          Write-Host "后端版本: $beVer"
+
+          "fe_ver=$feVer" >> $env:GITHUB_OUTPUT
+          "be_ver=$beVer" >> $env:GITHUB_OUTPUT
+
+      - name: 验证对应 tag 存在
+        if: steps.gate.outputs.go == 'true' && steps.gate.outputs.manual_tag == ''
+        id: tagcheck
+        shell: pwsh
+        run: |
+          $beVer = "${{ steps.probe.outputs.be_ver }}"
+          $tag = "rust-v$beVer"
+          Write-Host "推断 tag: $tag"
+
+          $remote = git ls-remote --tags https://github.com/openai/codex "refs/tags/$tag"
+          if ([string]::IsNullOrWhiteSpace($remote)) {
+            Write-Host "::error::tag $tag 在 openai/codex 不存在。可用的相近 tag："
+            git ls-remote --tags https://github.com/openai/codex "refs/tags/rust-v*" |
+              ForEach-Object { ($_ -split '\s+')[-1] } |
+              Select-Object -Last 12 | ForEach-Object { Write-Host "  $_" }
+            "ok=false" >> $env:GITHUB_OUTPUT
+            "tag=$tag" >> $env:GITHUB_OUTPUT
+          } else {
+            Write-Host "tag 存在：$($remote.Trim())"
+            "ok=true" >> $env:GITHUB_OUTPUT
+            "tag=$tag" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: 决定
+        id: decide
+        shell: pwsh
+        run: |
+          $go      = "${{ steps.gate.outputs.go }}"
+          $manual  = "${{ steps.gate.outputs.manual_tag }}"
+          $tagOk   = "${{ steps.tagcheck.outputs.ok }}"
+          $tag     = "${{ steps.tagcheck.outputs.tag }}"
+          $feVer   = "${{ steps.probe.outputs.fe_ver }}"
+          $beVer   = "${{ steps.probe.outputs.be_ver }}"
+          $etag    = "${{ steps.remote.outputs.etag }}"
+
+          if ($go -ne "true") {
+            $r = "${{ steps.gate.outputs.reason }}"
+            Write-Host "不编译：$r"
+            "build=false" >> $env:GITHUB_OUTPUT
+            "reason=$r" >> $env:GITHUB_OUTPUT
+            return
+          }
+
+          if ($manual -ne "") {
+            Write-Host "手动模式，直接编 $manual"
+            "build=true" >> $env:GITHUB_OUTPUT
+            "tag=$manual" >> $env:GITHUB_OUTPUT
+            "reason=手动指定 tag" >> $env:GITHUB_OUTPUT
+            "fe_ver=" >> $env:GITHUB_OUTPUT
+            "be_ver=" >> $env:GITHUB_OUTPUT
+            "etag=$etag" >> $env:GITHUB_OUTPUT
+            return
+          }
+
+          if ($tagOk -ne "true") {
+            $r = "后端版本 $beVer 对应的 tag $tag 在官方仓库不存在，需人工确认"
+            Write-Host "不编译：$r"
+            "build=false" >> $env:GITHUB_OUTPUT
+            "reason=$r" >> $env:GITHUB_OUTPUT
+            "tag=$tag" >> $env:GITHUB_OUTPUT
+            "fe_ver=$feVer" >> $env:GITHUB_OUTPUT
+            "be_ver=$beVer" >> $env:GITHUB_OUTPUT
+            "etag=$etag" >> $env:GITHUB_OUTPUT
+            return
+          }
+
+          $r = "前端 $feVer / 后端 $beVer / tag $tag 全部对上"
+          Write-Host "编译：$r"
+          "build=true"  >> $env:GITHUB_OUTPUT
+          "tag=$tag"    >> $env:GITHUB_OUTPUT
+          "reason=$r"   >> $env:GITHUB_OUTPUT
+          "fe_ver=$feVer" >> $env:GITHUB_OUTPUT
+          "be_ver=$beVer" >> $env:GITHUB_OUTPUT
+          "etag=$etag"  >> $env:GITHUB_OUTPUT
 
       - name: 汇总
-        id: pick
+        shell: pwsh
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ steps.manual.outputs.tag }}" >> "$GITHUB_OUTPUT"
-            echo "should_build=true" >> "$GITHUB_OUTPUT"
-            echo "reason=手动触发" >> "$GITHUB_OUTPUT"
-          else
-            TAG="${{ steps.check.outputs.tag }}"
-            SB="${{ steps.check.outputs.should_build }}"
-            # 有新版本但没确定 tag 时，不自动编（避免猜错版本）
-            if [ "$SB" = "true" ] && [ -z "$TAG" ]; then
-              SB="false"
-              echo "检测到新版，但 MSIX 版本号与 codex tag 无自动对照，需手动指定 tag 后触发"
-            fi
-            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-            echo "should_build=$SB" >> "$GITHUB_OUTPUT"
-            echo "reason=${{ steps.check.outputs.reason }}" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: 结果
-        run: |
-          echo "should_build: ${{ steps.pick.outputs.should_build }}"
-          echo "tag:          ${{ steps.pick.outputs.tag }}"
-          echo "reason:       ${{ steps.pick.outputs.reason }}"
+          @"
+          ===== 检测结果 =====
+          build : ${{ steps.decide.outputs.build }}
+          tag   : ${{ steps.decide.outputs.tag }}
+          前端  : ${{ steps.decide.outputs.fe_ver }}
+          后端  : ${{ steps.decide.outputs.be_ver }}
+          ETag  : ${{ steps.decide.outputs.etag }}
+          原因  : ${{ steps.decide.outputs.reason }}
+          ===================
+          "@ | Write-Host
 
   # ---------------------------------------------------------------
   # 第二步：编译
   # ---------------------------------------------------------------
   build:
     needs: resolve
-    if: needs.resolve.outputs.should_build == 'true'
+    if: needs.resolve.outputs.build == 'true'
     runs-on: windows-latest
-    timeout-minutes: 180
+    timeout-minutes: 240
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: 关闭 Windows 长路径限制问题
+      - name: 关闭 Windows 长路径限制
         shell: pwsh
         run: |
           # codex 的 rusty_v8 子模块路径超过 260 字符
@@ -121,17 +268,17 @@ jobs:
             -Name LongPathsEnabled -Value 1 -PropertyType DWORD -Force | Out-Null
           Write-Host "longpaths 已开启"
 
-      - name: 检查 Rust 环境
+      - name: 环境信息
         shell: pwsh
         run: |
           rustc --version
           cargo --version
+          Write-Host "目标 tag: ${{ needs.resolve.outputs.tag }}"
 
       - name: 浅克隆指定 tag
         shell: pwsh
         run: |
           $tag = "${{ needs.resolve.outputs.tag }}"
-          Write-Host "克隆 $tag"
           git clone --depth 1 --branch $tag https://github.com/openai/codex.git src
           if (-not (Test-Path "src/codex-rs")) { throw "克隆后没有 codex-rs 目录" }
           Write-Host "克隆完成"
@@ -139,32 +286,27 @@ jobs:
       - name: 应用 overlay 并检查冲突
         shell: pwsh
         run: |
-          $overlay = "overlay"
-          $src = "src"
+          $overlay = Resolve-Path overlay
           $conflict = @()
-
-          Get-ChildItem $overlay -Recurse -Filter *.rs | ForEach-Object {
-            $rel = $_.FullName.Substring((Resolve-Path $overlay).Path.Length).TrimStart('\','/')
-            $target = Join-Path $src $rel
+          Get-ChildItem overlay -Recurse -Filter *.rs | ForEach-Object {
+            $rel = $_.FullName.Substring($overlay.Path.Length).TrimStart('\','/')
+            $target = Join-Path "src" $rel
             if (-not (Test-Path (Split-Path -Parent $target))) {
               $conflict += "目标目录不存在（上游可能重构了）: $rel"
             }
             Copy-Item $_.FullName $target -Force
             Write-Host "  覆盖 $rel"
           }
-
           if ($conflict.Count -gt 0) {
-            $conflict | ForEach-Object { Write-Error $_ }
+            $conflict | ForEach-Object { Write-Host "::error::$_" }
             throw "overlay 与上游结构不匹配，停止编译"
           }
-          Write-Host "overlay 覆盖完成"
+          Write-Host "overlay 覆盖完成（8 个文件）"
 
       - name: 干跑模式到此为止
         if: inputs.dry_run
         shell: pwsh
-        run: |
-          Write-Host "dry_run=true，跳过编译"
-          Write-Host "已确认：克隆成功 + overlay 无冲突"
+        run: Write-Host "dry_run=true，跳过编译。已确认：克隆成功 + overlay 无冲突"
 
       - name: 编译 codex-cli
         if: ${{ !inputs.dry_run }}
@@ -173,17 +315,17 @@ jobs:
         run: |
           # LTO 会让产物在部分机器上 STATUS_STACK_BUFFER_OVERRUN 崩溃
           $env:CARGO_PROFILE_RELEASE_LTO = "false"
-          $env:CARGO_NET_OFFLINE = "false"
           Write-Host "开始编译（预计 40-90 分钟）"
-          cargo build --release -p codex-cli 2>&1 | Tee-Object -FilePath ../build.log
+          cargo build --release -p codex-cli 2>&1 | Tee-Object -FilePath ../../build.log
           if ($LASTEXITCODE -ne 0) {
             Write-Host "=== 编译失败，最后 60 行 ==="
-            Get-Content ../build.log -Tail 60
+            Get-Content ../../build.log -Tail 60
             throw "cargo build 失败"
           }
 
       - name: 校验产物
         if: ${{ !inputs.dry_run }}
+        id: artifact
         shell: pwsh
         run: |
           $exe = "src/codex-rs/target/release/codex.exe"
@@ -194,16 +336,21 @@ jobs:
           New-Item -ItemType Directory -Force -Path out | Out-Null
           Copy-Item $exe out/codex.exe
           @{
-            tag          = "${{ needs.resolve.outputs.tag }}"
+            tag           = "${{ needs.resolve.outputs.tag }}"
             kernelVersion = $ver
-            sha256       = $hash
-            bytes        = $size
-            builtAt      = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-            runId        = "${{ github.run_id }}"
+            frontendVersion = "${{ needs.resolve.outputs.fe_ver }}"
+            msixEtag      = "${{ needs.resolve.outputs.etag }}"
+            sha256        = $hash
+            bytes         = $size
+            builtAt       = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            runId         = "${{ github.run_id }}"
           } | ConvertTo-Json | Set-Content out/build-info.json
           Write-Host "版本: $ver"
           Write-Host "大小: $size 字节"
           Write-Host "SHA256: $hash"
+          "sha=$hash" >> $env:GITHUB_OUTPUT
+          "bytes=$size" >> $env:GITHUB_OUTPUT
+          "ver=$ver" >> $env:GITHUB_OUTPUT
 
       - name: 上传产物
         if: ${{ !inputs.dry_run }}
@@ -213,3 +360,63 @@ jobs:
           path: out/
           retention-days: 90
           if-no-files-found: error
+
+  # ---------------------------------------------------------------
+  # 第三步：编译成功后把新版本记进 versions.json
+  # ---------------------------------------------------------------
+  record:
+    needs: [resolve, build]
+    if: needs.resolve.outputs.build == 'true' && !inputs.dry_run
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 追加版本记录
+        run: |
+          set -e
+          node - <<'NODE'
+          const fs = require('fs');
+          const v = JSON.parse(fs.readFileSync('versions.json', 'utf8'));
+          const tag = process.env.TAG;
+          const be  = process.env.BE || process.env.TAG.replace(/^rust-v/, '');
+          const fe  = process.env.FE || '';
+          const etag = process.env.ETAG || '';
+          // 同一 tag 已有记录则跳过
+          if (v.versions.some(x => x.codexTag === tag)) {
+            console.log('已存在该 tag 的记录，跳过');
+            process.exit(0);
+          }
+          v.versions.push({
+            offlineVersion: fe,
+            msixEtag: etag,
+            codexTag: tag,
+            kernelVersion: 'codex-cli ' + be,
+            kernelSha256: '',
+            kernelBytes: 0,
+            buildSource: 'github-actions',
+            verifiedAt: new Date().toISOString().slice(0, 10),
+            status: 'untested',
+            note: '由 CI 编译产出，未在真实桌面版上验证。验证通过后把 status 改成 verified 并补 kernelSha256。'
+          });
+          fs.writeFileSync('versions.json', JSON.stringify(v, null, 2) + '\n');
+          console.log('已追加 ' + tag);
+          NODE
+        env:
+          TAG: ${{ needs.resolve.outputs.tag }}
+          BE: ${{ needs.resolve.outputs.be_ver }}
+          FE: ${{ needs.resolve.outputs.fe_ver }}
+          ETAG: ${{ needs.resolve.outputs.etag }}
+
+      - name: 提交
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet versions.json; then
+            echo "无变化"
+            exit 0
+          fi
+          git add versions.json
+          git commit -m "chore: 记录 ${{ needs.resolve.outputs.tag }} 编译结果（待验证）"
+          git push

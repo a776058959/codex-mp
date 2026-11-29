@@ -151,7 +151,10 @@ jobs:
           # 跑 --version
           $out = & "$PWD/probe/codex.exe" --version 2>&1
           Write-Host "codex.exe --version → $out"
-          if ($out -match '(\d+\.\d+\.\d+-alpha\.\d+)') {
+          # 版本可能是 0.171.0-alpha.13.2 这种四段式（alpha 后不止一段数字），
+          # 不能写成 \d+ 只吃一段——那样 0.171.0-alpha.13.2 会被截成 alpha.13，
+          # 而 rust-v0.171.0-alpha.13 这个 tag 真实存在，会静默编出错误版本。
+          if ($out -match '(\d+\.\d+\.\d+-[a-zA-Z]+(?:\.\d+)+)') {
             $beVer = $Matches[1]
           } elseif ($out -match '(\d+\.\d+\.\d+)') {
             $beVer = $Matches[1]

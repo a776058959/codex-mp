@@ -1,0 +1,15 @@
+# 官方源码浅克隆与构建工作区（只在仓库根目录，每个 tag 一份，太大不进版本控制）
+/upstream/
+/src/
+
+# 构建产物
+/out/
+target/
+*.exe
+*.pdb
+
+# 临时文件
+repo.json
+*.log
+*.log.err
+gh_tok.txt

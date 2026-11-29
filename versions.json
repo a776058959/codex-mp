@@ -1,0 +1,24 @@
+{
+  "_comment": "Codex 多 provider 补丁的版本对应表。每验证通过一版加一条。",
+  "_fields": {
+    "offlineVersion": "离线版 build-info.json 里的 version（MSIX 版本号）",
+    "codexTag": "对应 openai/codex 的 git tag",
+    "kernelVersion": "codex.exe --version 的输出",
+    "kernelSha256": "编译产物完整性校验（前 24 位即可）",
+    "kernelBytes": "编译产物字节数",
+    "verifiedAt": "实际测试日期",
+    "status": "verified=已实测可用 / untested=未测"
+  },
+  "versions": [
+    {
+      "offlineVersion": "26.1120.6357.0",
+      "codexTag": "rust-v0.171.0-alpha.13.2",
+      "kernelVersion": "codex-cli 0.171.0-alpha.13.2",
+      "kernelSha256": "f31650e0ffe88fcbe0bf0227",
+      "kernelBytes": 404746240,
+      "verifiedAt": "2026-11-29",
+      "status": "verified",
+      "note": "多 provider 热切换首次打通。三个 apigoto 模型（sol/astra/terra）与两个 opencode 模型可同会话互切，无需重启。"
+    }
+  ]
+}

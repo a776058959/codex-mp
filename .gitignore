@@ -13,3 +13,4 @@ repo.json
 *.log
 *.log.err
 gh_tok.txt
+*.bak

@@ -631,17 +631,11 @@ impl ModelClient {
             .read()
             .ok()
             .and_then(|registry| registry.get(prefix).cloned())?;
-        let already = {
-            let current = self
-                .provider_override
-                .read()
-                .map(|guard| guard.is_some())
-                .unwrap_or(false);
-            current
-        };
-        if !already {
-            self.set_provider_override(Some(resolved));
-        }
+        // Always retarget from the slug. An earlier "only when unset" guard pinned the first
+        // provider a session ever used, so switching to a model from another vendor kept
+        // talking to the old one. The slug prefix is the user's actual pick, so honour it on
+        // every request; setting the same provider again is a no-op.
+        self.set_provider_override(Some(resolved));
         Some(bare.to_string())
     }
 

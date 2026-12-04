@@ -322,25 +322,26 @@ impl Session {
 
         // [MULTI-PROVIDER] Point the model client at the provider that serves the requested
         // model. The merged catalog can offer models from several vendors, so a turn that picks
-        // one of those has to be routed there explicitly; selecting the session default clears
-        // the override again.
+        // one of those has to be routed there explicitly.
+        //
+        // Note: this used to clear the override to None when the picked provider matched the
+        // config default. That made `active_provider()` fall back to the provider the session
+        // was *created* with, which is stale after a fork or a model switch — picking
+        // `apigoto/gpt-6.2-sol` in a session born on `opencode-go` still sent the request to
+        // opencode. Always set the resolved provider explicitly instead.
         if let Some(provider_id) = owning_provider {
-            let override_provider = if provider_id == turn_context.config.model_provider_id {
-                None
-            } else {
-                turn_context
-                    .config
-                    .model_providers
-                    .get(&provider_id)
-                    .cloned()
-                    .map(|info| {
-                        let provider_auth = codex_model_provider::ProviderAuthContext {
-                            credentials: Arc::clone(&self.services.auth_manager),
-                            runtime_auth: None,
-                        };
-                        provider_auth.model_provider(info)
-                    })
-            };
+            let override_provider = turn_context
+                .config
+                .model_providers
+                .get(&provider_id)
+                .cloned()
+                .map(|info| {
+                    let provider_auth = codex_model_provider::ProviderAuthContext {
+                        credentials: Arc::clone(&self.services.auth_manager),
+                        runtime_auth: None,
+                    };
+                    provider_auth.model_provider(info)
+                });
             self.services.model_client.set_provider_override(override_provider);
         }
         let environments = environment_requests.map(|requests| {

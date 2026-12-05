@@ -2,7 +2,7 @@
 
 让 Codex 桌面版支持**在同一会话内切换不同 AI 接入商**。
 
-官方 Codex 一个会话绑定一个提供商：想换别家只能改配置文件的默认 provider，再开新会话，旧会话的上下文就废了。这个项目给 Codex 的后端内核打补丁，让每次请求按模型名里的供应商前缀决定去向，于是同一会话可以自由切换。
+官方 Codex 一个会话绑定一个提供商：想换别家只能改配置文件的默认 provider，再开新会话，旧会话的上下文就废了。这个项目给 Codex 的后端内核打补丁，让每次请求按模型名里的供应商前缀决定去向。
 
 ```
 同一会话内：
@@ -17,10 +17,12 @@
 
 ## 目录
 
-- [安装](#安装)
-- [使用](#使用)
-- [工作原理](#工作原理)
-- [自行编译](#自行编译)
+- [快速开始](#快速开始)
+- [包里有什么](#包里有什么)
+- [首次使用](#首次使用)
+- [手工配置](#手工配置)
+- [自行编译内核](#自行编译内核)
+- [正式包怎么组装](#正式包怎么组装)
 - [已知限制](#已知限制)
 - [项目结构](#项目结构)
 - [上游项目](#上游项目)
@@ -28,150 +30,174 @@
 
 ---
 
-## 安装
+## 快速开始
 
-### 前置条件
+从 [Releases](https://github.com/a776058959/codex-mp/releases) 下载最新正式版。
 
-需要已有的 **Codex 桌面版离线包**（含 `_internal/app/ChatGPT.exe` 的目录结构）。官方 MSIX 安装版受系统锁定，无法替换后端文件，因此本项目基于离线重打包版本工作。
+1. 解压到任意目录（路径不带中文和空格更稳）
+2. 双击 `CodexLauncher.exe`
+3. 在「提供商与模型」页填 API Key 和端点
+4. 回「启动」页点启动
 
-获取离线包：见 [上游项目](#上游项目) 中的离线版仓库。
+不需要预先安装 Codex，也不需要自己配配置文件。
 
-### 获取内核
+首次运行会在 `%USERPROFILE%\.codex\` 下建配置目录。如果那里已经有会话，不会动。
 
-从 [Releases](https://github.com/a776058959/codex-mp/releases) 下载对应版本的压缩包。
+### Release 有两种
 
-Release 分两类：
-
-| Tag 格式 | 说明 | 内容 |
+| Tag 格式 | 是什么 | 怎么用 |
 |---|---|---|
-| `v<桌面版版本>` | 正式版，跟随官方桌面版更新 | 内核 + 构建信息 |
-| `kernel-dev-<内核版本>-r<运行号>` | 手动触发的开发版 | 仅内核 |
+| `v26.1120.6357.0` | 正式版，完整分发包 | 解压即用 |
+| `kernel-dev-0.171.0-alpha.13.2-r14` | 开发版，只有内核 | 覆盖到已有离线版，调试用 |
 
-正式版 tag 使用官方桌面版版本号（如 `v26.1120.6357.0`），因为版本检测针对的就是桌面版。
-
-### 替换内核
-
-1. 完全退出 Codex（确认任务栏和托盘都没有残留）
-2. 解压下载的 zip，得到 `codex.exe`
-3. 覆盖到：
-
-```
-<离线版目录>\_internal\app\resources\codex.exe
-```
-
-建议先备份原文件。
-
-### 校验安装
-
-```powershell
-.\_internal\app\resources\codex.exe --version
-```
-
-输出应为 `codex-cli 0.171.0-alpha.13.2` 这类版本号。具体版本取决于你下载的 Release。
+正式版的版本号跟官方桌面版对齐，因为它检测新版检测的就是桌面版版本。
 
 ---
 
-## 使用
+## 包里有什么
 
-### 配置提供商
-
-编辑 `%USERPROFILE%\.codex\config.toml`，为每个接入商添加一段：
-
-```toml
-[model_providers.opencode-go]
-name = "OpenCode Go"
-base_url = "https://api.example.com/v1"
-wire_api = "responses"
-experimental_bearer_token = "sk-..."
+```
+codex-mp-26.1120.6357.0/
+├── CodexLauncher.exe                 启动器，双击这个
+├── config.toml.example               配置模板（纯注释，不带 key）
+├── build-info.json                   版本与哈希信息
+├── Codex.cmd                         命令行启动方式
+├── Setup Codex.cmd                   首次初始化
+└── _internal/
+    ├── setup-codex-offline.ps1       离线初始化脚本
+    └── app/
+        ├── ChatGPT.exe               前端
+        ├── resources/
+        │   ├── app.asar              前端界面
+        │   └── codex.exe             后端内核（本项目编译）
+        └── ...                       技能集、运行时、依赖
 ```
 
-字段说明：
+三部分来源不同：
+
+| 部分 | 来源 |
+|---|---|
+| 前端（ChatGPT.exe、app.asar、技能集） | [上游离线版](https://github.com/lusipad/unofficial-codex-app-offline)，原样保留 |
+| 后端内核 `codex.exe` | 本仓库基于 `openai/codex` 对应 tag 编译，加了多 provider 补丁 |
+| `CodexLauncher.exe` | 本仓库 `launcher/` 源码编译 |
+
+包内**不含**任何 `config.toml`、`auth.json`、会话数据库。打包脚本会把它们找出来并中止。
+
+---
+
+## 首次使用
+
+启动器有五个页面。
+
+### 启动
+
+显示 Codex 的安装状态与版本，点按钮启动。启动时会复现离线版 `Codex.cmd` 的全部环境设置：
+
+```
+CODEX_ELECTRON_ENABLE_WINDOWS_COMPUTER_USE=1
+CODEX_OFFLINE_ROOT = <程序根目录>
+CODEX_HOME         = 从 skill-installer.env 读（系统已有则不覆盖）
+工作目录            = _internal\app
+```
+
+### 提供商与模型
+
+左侧列出 `config.toml` 里的所有 `[model_providers.*]`，右侧编辑详情。
+
+新增一个接入商需要填：
 
 | 字段 | 说明 |
 |---|---|
-| `name` | 显示名 |
-| `base_url` | API 端点 |
-| `wire_api` | `responses` 或 `chat`，取决于端点支持哪种协议 |
-| `experimental_bearer_token` | API 密钥（与 `auth` 二选一） |
-| `auth` | 执行命令获取密钥，适合有 CLI 工具的场景 |
-| `model_catalog_url` | 模型清单端点，可选 |
+| ID | 段名，也是模型前缀（如 `apigoto`） |
+| 显示名 | 界面上看到的名字 |
+| base_url | API 端点 |
+| wire_api | `responses` 或 `chat` |
+| API Key | 存在 `experimental_bearer_token`，或改用 `auth` 执行命令取 |
 
-### 配置模型
+填完点「获取可用模型」，会从接入商端点拉模型清单，勾选后导入。导入时自动加供应商前缀，并尽量带上思考强度配置。
 
-模型清单文件由顶层 `model_catalog_json` 指向，每个模型条目需要 `slug` 带提供商前缀：
+### 思考挡位
+
+Codex 界面上能选哪些思考强度，由两件事取交集决定：
+
+1. 每个模型条目里的 `supported_reasoning_levels`
+2. `config.toml` 的 `[desktop] enabled-reasoning-efforts` 全局白名单
+
+这个页面把两件事分开管：
+
+- **白名单**：勾选式编辑，可手工加自定义档位。配置里没有这一项时，「补齐白名单」按钮才可点
+- **模型挡位**：每行左边可编辑、右边显示实际会显示的结果。拉取到的值会填进左边作为默认，可以直接保存，也可以改完再保存
+
+不同接入商支持的档位不一样（有的只到 `max`，有的有 `ultra`），有些端点干脆不返回档位信息。这里的值是参考，以实际能用为准。
+
+### 版本与更新
+
+显示前端版本、内核版本、配置路径。有配置不一致时会列出来：
+
+- 警告级：供应商段不存在、模型不在清单里 —— 可以看出问题
+- 说明级：`model` 前缀与 `model_provider` 不同 —— 这不影响使用，实际路由按前缀走
+
+### 关于
+
+版本、项目地址、上游出处。
+
+---
+
+## 手工配置
+
+不用启动器也可以。编辑 `%USERPROFILE%\.codex\config.toml`：
+
+```toml
+# 接入商
+[model_providers.apigoto]
+name = "apigoto"
+base_url = "https://api.example.com/v1"
+wire_api = "responses"
+experimental_bearer_token = "sk-..."
+
+[model_providers.opencode-go]
+name = "OpenCode Go"
+base_url = "https://api2.example.com/v1"
+wire_api = "responses"
+auth = { command = "opencode token", args = [] }
+```
+
+```toml
+# 默认模型（带供应商前缀）
+model = "apigoto/gpt-6.2-sol"
+model_provider = "apigoto"
+model_catalog_json = "C:/Users/你/.codex/model-catalogs/我的清单.json"
+
+# 可选：思考强度白名单
+[desktop]
+enabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "max"]
+```
+
+模型清单是独立的 JSON 文件，每个条目形如：
 
 ```json
 {
-  "models": [
-    {
-      "slug": "opencode-go/deepseek-v4.1-flash",
-      "display_name": "DeepSeek V4.1 Flash",
-      "context_window": 922000,
-      "default_reasoning_level": "high",
-      "supported_reasoning_levels": [
-        { "effort": "low", "description": "快速响应" },
-        { "effort": "high", "description": "深度推理" }
-      ]
-    }
+  "slug": "apigoto/gpt-6.2-sol",
+  "display_name": "GPT-6.2 Sol",
+  "context_window": 200000,
+  "default_reasoning_level": "medium",
+  "supported_reasoning_levels": [
+    { "effort": "low", "description": "快速响应" },
+    { "effort": "medium", "description": "平衡" },
+    { "effort": "high", "description": "深度推理" }
   ]
 }
 ```
 
-`slug` 的前缀必须与 `config.toml` 里的某个 `[model_providers.<id>]` 对应。
-
-### 切换模型
-
-在 Codex 界面的模型选择器里选择即可。切换后**第一条消息可能仍发往旧提供商**（见[已知限制](#已知限制)），再发一条即恢复正常。
-
-### 思考强度
-
-界面上可选的思考强度由两件事共同决定：
-
-1. 模型条目里的 `supported_reasoning_levels`
-2. `config.toml` 的全局白名单：
-
-```toml
-[desktop]
-enabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "max", "ultra"]
-```
-
-最终显示的是两者的交集。模型没声明的档位即使写进白名单也不会出现。
+`slug` 的前缀必须对应某个 `[model_providers.<id>]`。
 
 ---
 
-## 工作原理
+## 自行编译内核
 
-### 请求路由
+内核源码不在本仓库。编译时从 `openai/codex` 克隆指定 tag，再用 `overlay/` 覆盖掉要改的文件。
 
-Codex 界面发出的模型标识形如 `<provider>/<model>`。补丁在构建请求时拆开这个标识：
-
-```
-"apigoto/gpt-6.2-sol"
-   ↓  split_once('/')
-provider = "apigoto"    model = "gpt-6.2-sol"
-   ↓
-查 provider registry，设置本次请求的 provider override
-   ↓
-请求发往 apigoto 的 base_url，payload 里是裸模型名 gpt-6.2-sol
-```
-
-关键实现在 `core/src/client.rs` 的 `retarget_from_slug`，它在 `build_responses_request` 内部调用，所以「决定走哪家」和「决定线上模型名」在同一处完成。
-
-### 模型清单聚合
-
-`catalog_processor.rs` 把配置里所有提供商名下的模型合并成一份清单返回给界面，并按 slug 前缀记录归属关系。
-
-### 为什么不能只改 `model_provider`
-
-`model_provider` 是会话级配置，创建会话时固定。改它需要重开会话，这正是本项目要解决的问题。
-
-补丁的做法是让 `ModelClient` 持有可变引用（`RwLock`）指向当前 provider，每次请求按 slug 前缀重设，这样会话不必重建。
-
----
-
-## 自行编译
-
-### GitHub Actions（推荐）
+### 用 GitHub Actions
 
 工作流 `.github/workflows/build.yml` 每天 UTC 04:00 检查一次官方 MSIX：
 
@@ -179,9 +205,9 @@ provider = "apigoto"    model = "gpt-6.2-sol"
 2. 未变化则结束，不下载不编译
 3. 变化则解出前端版本（`AppxManifest`）与后端版本（`codex.exe --version`）
 4. 验证后端版本对应的 tag 在 `openai/codex` 存在
-5. 全部通过后编译并发布 Release
+5. 编译内核、编译启动器、下载上游离线包、组装完整包、发布
 
-手动触发：
+手动触发（只编内核，发开发版）：
 
 ```bash
 gh workflow run build.yml -f tag=rust-v0.171.0-alpha.13.2
@@ -196,24 +222,64 @@ gh workflow run build.yml -f tag=rust-v0.171.0-alpha.13.2
 环境要求：
 
 - Rust 工具链
-- `git config --global core.longpaths true` 且注册表 `LongPathsEnabled=1`（rusty_v8 子模块路径超过 260 字符）
+- `git config --global core.longpaths true` 且注册表 `LongPathsEnabled=1`
+  （rusty_v8 子模块路径超过 260 字符）
 - `CARGO_HOME` 指向短路径
 
-单次编译耗时 70~140 分钟。
+单次编译 70~140 分钟。
 
-### 组装分发包
+---
 
-编译产物只是一个 `codex.exe`。要组装成可分发形式：
+## 正式包怎么组装
+
+正式版由 CI 自动组装，三步：
+
+**1. 编译启动器**
+
+```powershell
+dotnet publish launcher/CodexLauncher.csproj `
+  -c Release -r win-x64 --self-contained true `
+  -p:PublishSingleFile=true `
+  -p:EnableCompressionInSingleFile=true `
+  -p:IncludeNativeLibrariesForSelfExtract=true `
+  -o launcher-out
+```
+
+**2. 下载上游离线包**
+
+```powershell
+gh release download offline-v26.1120.6357.0 `
+  -R lusipad/unofficial-codex-app-offline `
+  -p '*portable.zip' -D base
+```
+
+核对上游 `SHA256SUMS.txt`，解压，定位含 `_internal` 的那层目录。
+
+**3. 组装与自检**
+
+```
+换 _internal/app/resources/codex.exe
+放 CodexLauncher.exe 到根目录
+生成 config.toml.example
+写 build-info.json
+
+安全检查：不得出现 config.toml / auth.json / 会话库
+必需文件：启动器、ChatGPT.exe、codex.exe、setup 脚本、build-info、模板
+
+Compress-Archive -CompressionLevel Fastest
+```
+
+本地想自己组装也可以用 `scripts/make-portable.ps1`：
 
 ```powershell
 .\scripts\make-portable.ps1 `
-    -OfflineRoot D:\CodexOffline `
-    -Kernel      .\out\codex.exe `
-    -Launcher    .\CodexLauncher.exe `
-    -OutDir      .\dist
+  -OfflineRoot D:\CodexOffline `
+  -Kernel      .\out\codex.exe `
+  -Launcher    .\launcher-out\CodexLauncher.exe `
+  -OutDir      .\dist
 ```
 
-脚本会复制离线包、替换内核、生成配置模板、自检必需文件，最后打包 zip。
+它与 CI 的逻辑一致，区别是读本地已有的离线版目录而不是下载。
 
 ---
 
@@ -229,20 +295,13 @@ gh workflow run build.yml -f tag=rust-v0.171.0-alpha.13.2
 
 Codex 的 `wire_api` 仅支持 `responses` 和 `chat`，不支持 Anthropic 的 `messages` 协议。只暴露 `/v1/messages` 端点的模型（部分中转站的 Claude、DeepSeek）在本项目下无法工作，与补丁无关。
 
-### `model_provider` 与模型前缀不一致是正常的
+### 思考强度以接入商实际支持为准
 
-`model_provider` 只在还没有任何请求时作为兜底，实际路由由模型前缀决定。因此：
+有的端点返回完整档位列表，有的只给模型名，有的给了但和实际能力不符。启动器拉取到的值只是参考，写进去的档位如果服务端不认，会在请求时报错。遇到就手工改那一条。
 
-```toml
-model = "deepseek/deepseek-flash"
-model_provider = "apigoto"
-```
+### 上下文窗口需要自己确认
 
-这个组合可以正常工作。
-
-### 上下文窗口需要手动配置
-
-每个模型条目的 `context_window` 由你自己填。部分提供商的清单端点不返回该字段，需要按实际情况补齐。
+`context_window` 由模型条目决定，部分接入商的清单端点不返回该字段。填大了界面显示虚高，填小了浪费。
 
 ---
 
@@ -251,7 +310,7 @@ model_provider = "apigoto"
 ```
 overlay/                      补丁文件，覆盖到上游源码
   codex-rs/core/src/
-    client.rs                 请求路由（retarget_from_slug）
+    client.rs                 请求路由（retarget_from_slug 是唯一剥前缀的地方）
     session/
       step_activation.rs      模型切换时设置 provider
       session.rs              provider registry 注册
@@ -266,37 +325,41 @@ overlay/                      补丁文件，覆盖到上游源码
   codex-rs/async-utils/src/
     lib.rs                    线程栈 16MB → 64MB
 
+launcher/                     启动器源码（WPF / .NET 8）
+  MainWindow.xaml(.cs)        五个页面
+  ProviderStore.cs            config.toml 就地改行,保留注释与行尾符
+  ModelCatalog.cs             模型清单读写
+  ModelDiscovery.cs           从接入商端点拉模型
+  ConfigHealth.cs             配置一致性检查
+  ConfigSelfTest.cs           --selftest 的四项断言
+
 scripts/
-  build.ps1                   本地编译
-  make-portable.ps1           组装分发包
+  build.ps1                   本地编译内核
+  make-portable.ps1           本地组装完整包
   replace-kernel.ps1          替换本机内核
   fetch-kernel.mjs            从 Release 下载内核
   check-upstream.ps1          检查上游更新
 
-.github/workflows/build.yml   自动编译与发布
-versions.json                 编译记录（tag、SHA256、验证状态）
+.github/workflows/build.yml   自动检查、编译、组装、发布
+versions.json                 编译记录（tag、SHA256、前端版本）
 ```
-
-上游源码不在本仓库，编译时从 `openai/codex` 克隆指定 tag，再覆盖 `overlay/` 中的文件。
 
 ---
 
 ## 上游项目
 
-本项目建立在这些工作之上：
-
 | 项目 | 用途 | 许可 |
 |---|---|---|
-| [openai/codex](https://github.com/openai/codex) | Codex CLI 与桌面版后端内核源码 | Apache-2.0 |
-| [lusipad/unofficial-codex-app-offline](https://github.com/lusipad/unofficial-codex-app-offline) | Codex 桌面版离线重打包（提供可替换内核的目录结构） | 见该项目 |
+| [openai/codex](https://github.com/openai/codex) | Codex CLI 与桌面版后端内核源码，本项目的补丁基于它 | Apache-2.0 |
+| [lusipad/unofficial-codex-app-offline](https://github.com/lusipad/unofficial-codex-app-offline) | Codex 桌面版离线重打包，提供可替换内核的目录结构与前端 | 见该项目 |
 | [openai/skills](https://github.com/openai/skills) | 离线包内置的技能集 | 见该项目 |
 
-本仓库仅包含补丁文件，不重新分发上游源码。
+本仓库不重新分发上游源码，只包含补丁文件与启动器源码。正式版分发包里的前端部分原样取自上游离线版。
 
 ---
 
 ## 许可
 
-本仓库的补丁代码基于 [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0) 授权，与上游 `openai/codex` 一致。
+本仓库的补丁代码与启动器源码基于 [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0) 授权，与上游 `openai/codex` 一致。
 
 项目名称、商标及相关权利归各自所有者。

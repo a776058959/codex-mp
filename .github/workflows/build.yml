@@ -557,6 +557,7 @@ jobs:
             'CodexLauncher.exe',
             '_internal/app/ChatGPT.exe',
             '_internal/app/resources/codex.exe',
+            '_internal/setup-codex-offline.ps1',
             'build-info.json',
             'config.toml.example'
           )

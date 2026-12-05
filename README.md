@@ -197,21 +197,43 @@ enabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "max"]
 
 内核源码不在本仓库。编译时从 `openai/codex` 克隆指定 tag，再用 `overlay/` 覆盖掉要改的文件。
 
-### 用 GitHub Actions
+### 两个工作流
 
-工作流 `.github/workflows/build.yml` 每天 UTC 04:00 检查一次官方 MSIX：
+| 文件 | 触发 | 做什么 |
+|---|---|---|
+| `release.yml` | 每天 UTC 04:00 定时，也可手动补跑 | 正式版完整包 |
+| `kernel.yml` | 仅手动 | 只编内核，测后端改动 |
 
-1. 比对 MSIX 的 ETag 与 `versions.json` 的记录
-2. 未变化则结束，不下载不编译
-3. 变化则解出前端版本（`AppxManifest`）与后端版本（`codex.exe --version`）
+**release.yml 的流程**
+
+1. 取官方 MSIX 的 ETag，与 `versions.json` 最后一条比对
+2. 没变就结束，不下载不编译
+3. 变了则下 MSIX，解出前端版本（`AppxManifest`）与后端版本（`codex.exe --version`）
 4. 验证后端版本对应的 tag 在 `openai/codex` 存在
-5. 编译内核、编译启动器、下载上游离线包、组装完整包、发布
+5. **检查上游离线版仓库有没有同版本的 `portable.zip`**
+   没有就结束——这一步放在编译前，避免编完一个多小时后才发现组装不出包
+6. 编译内核、编译启动器
+7. 下载上游离线包，换内核、放启动器、生成模板、两项自检
+8. 发正式版：
 
-手动触发（只编内核，发开发版）：
+```
+tag     v<桌面版版本号>          例 v26.1120.6357.0
+标题    ChatGPT <桌面版版本号> (codex-mp)
+```
+
+上游还没跟上时，`versions.json` 不会更新（只有发布成功才追加记录），
+所以次日 ETag 仍是新的，上游一旦跟上会自动继续，不需要人工介入。
+
+**kernel.yml**
+
+只编内核，产物只有一个 zip：
 
 ```bash
-gh workflow run build.yml -f tag=rust-v0.171.0-alpha.13.2
+gh workflow run kernel.yml -f tag=rust-v0.171.0-alpha.13.2
 ```
+
+解压后覆盖到已有离线版的 `_internal\app\resources\codex.exe`。
+tag 格式 `kernel-dev-<内核版本>-r<run号>`，不占正式版号。
 
 ### 本地编译
 
@@ -340,7 +362,9 @@ scripts/
   fetch-kernel.mjs            从 Release 下载内核
   check-upstream.ps1          检查上游更新
 
-.github/workflows/build.yml   自动检查、编译、组装、发布
+.github/workflows/
+  release.yml   每天检查、编译、组装、发正式版
+  kernel.yml     手动编内核，测后端改动
 versions.json                 编译记录（tag、SHA256、前端版本）
 ```
 

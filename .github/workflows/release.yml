@@ -42,6 +42,7 @@ jobs:
       fe_ver:  ${{ steps.decide.outputs.fe_ver }}
       be_ver:  ${{ steps.decide.outputs.be_ver }}
       etag:    ${{ steps.decide.outputs.etag }}
+      offline_ok: ${{ steps.offlinecheck.outputs.ok }}
 
     steps:
       - uses: actions/checkout@v4
@@ -174,16 +175,46 @@ jobs:
             "tag=$tag" >> $env:GITHUB_OUTPUT
           }
 
+      - name: 检查上游离线包是否已有对应版本
+        if: steps.gate.outputs.go == 'true'
+        id: offlinecheck
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $fe  = "${{ steps.probe.outputs.fe_ver }}"
+          $tag = "offline-v$fe"
+          Write-Host "查上游: lusipad/unofficial-codex-app-offline  $tag"
+
+          # 只查有没有，不下载。放在编译之前是故意的：
+          # 编译要一个多小时，如果上游还没这个版本，编完也组装不出完整包，
+          # 那一小时就白花了。这里先挡掉，第二天再检查时上游大概率已经跟上。
+          $null = gh release view $tag -R lusipad/unofficial-codex-app-offline --json assets 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::warning::上游还没有 $tag。本次不编译，等上游跟上后次日自动重试。"
+            Write-Host "上游最近的几个版本："
+            gh release list -R lusipad/unofficial-codex-app-offline -L 5
+            "ok=false" >> $env:GITHUB_OUTPUT
+            "tag=$tag" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+
+          Write-Host "上游已有 $tag，可以继续编译"
+          "ok=true" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
       - name: 决定
         id: decide
         shell: pwsh
         run: |
-          $go    = "${{ steps.gate.outputs.go }}"
-          $tagOk = "${{ steps.tagcheck.outputs.ok }}"
+          $go        = "${{ steps.gate.outputs.go }}"
+          $tagOk     = "${{ steps.tagcheck.outputs.ok }}"
           $tag   = "${{ steps.tagcheck.outputs.tag }}"
           $feVer = "${{ steps.probe.outputs.fe_ver }}"
           $beVer = "${{ steps.probe.outputs.be_ver }}"
           $etag  = "${{ steps.remote.outputs.etag }}"
+          $offlineOk  = "${{ steps.offlinecheck.outputs.ok }}"
+          $offlineTag = "${{ steps.offlinecheck.outputs.tag }}"
 
           # 用 exit 0 退出，不用 return
           if ($go -ne "true") {
@@ -191,6 +222,18 @@ jobs:
             Write-Host "不编译：$r"
             "build=false" >> $env:GITHUB_OUTPUT
             "reason=$r" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+
+          if ($offlineOk -ne "true") {
+            $r = "上游还没有 $offlineTag，本次不编译（避免编完组装不出包）。等上游跟上后次日自动重试"
+            Write-Host "不编译：$r"
+            "build=false" >> $env:GITHUB_OUTPUT
+            "reason=$r" >> $env:GITHUB_OUTPUT
+            "tag=$tag" >> $env:GITHUB_OUTPUT
+            "fe_ver=$feVer" >> $env:GITHUB_OUTPUT
+            "be_ver=$beVer" >> $env:GITHUB_OUTPUT
+            "etag=$etag" >> $env:GITHUB_OUTPUT
             exit 0
           }
 

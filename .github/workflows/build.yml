@@ -361,48 +361,253 @@ jobs:
           "bytes=$size" >> $env:GITHUB_OUTPUT
           "ver=$ver" >> $env:GITHUB_OUTPUT
 
-      - name: 打成分发包
+      - name: 判定发布类型
         if: ${{ !inputs.dry_run }}
         shell: pwsh
         run: |
-          # 发布两类东西，故意分开放，不混：
+          # 两条发布线，故意分开，不混：
           #
           #   正式版（schedule 触发，官方桌面版真有新版）
-          #     tag  = v<前端版本>           例 v26.1120.6357.0
-          #     内容 = 前端版本 + 后端内核；将来分发包齐了也放这里
+          #     tag    = v<桌面版版本号>            例 v26.1120.6357.0
+          #     产物   = 解压即用的完整包
+          #              咱们编译的内核 + 上游离线包全部内容 + 咱们的启动器
           #     命名依据是「桌面版版本号」，因为检测新版检测的就是它
           #
           #   手动版（workflow_dispatch 编指定 tag）
-          #     tag  = kernel-dev-<内核版本>-r<run号>
-          #     内容 = 只有内核，给开发/试版用，不占正式版号
+          #     tag    = kernel-dev-<内核版本>-r<run号>
+          #     产物   = 只有内核，给开发/试版用，不占正式版号
           #
           $kernelTag = "${{ needs.resolve.outputs.tag }}"
           $kernelVer = $kernelTag -replace '^rust-v', ''
           $feVer     = "${{ needs.resolve.outputs.fe_ver }}"
           $manual    = "${{ github.event_name }}" -eq "workflow_dispatch"
+          $isDev     = $manual -or [string]::IsNullOrWhiteSpace($feVer)
 
-          if ($manual -or [string]::IsNullOrWhiteSpace($feVer)) {
-            $relTag = "kernel-dev-$kernelVer-r${{ github.run_number }}"
+          if ($isDev) {
+            $relTag  = "kernel-dev-$kernelVer-r${{ github.run_number }}"
             $relName = "内核开发版 $kernelVer (run #${{ github.run_number }})"
           } else {
-            $relTag = "v$feVer"
+            $relTag  = "v$feVer"
             # 标题按官方桌面版的命名格式：ChatGPT <版本号>；后缀标明这是带补丁的版本
             $relName = "ChatGPT $feVer (codex-mp)"
           }
-          Write-Host "发布 tag: $relTag"
 
+          Write-Host "发布 tag : $relTag"
+          Write-Host "发布类型 : $(if ($isDev) {'内核开发版'} else {'完整分发包'})"
+
+          "ver=$kernelVer"    >> $env:GITHUB_OUTPUT
+          "fe=$feVer"         >> $env:GITHUB_OUTPUT
+          "reltag=$relTag"    >> $env:GITHUB_OUTPUT
+          "relname=$relName"  >> $env:GITHUB_OUTPUT
+          "isdev=$isDev"      >> $env:GITHUB_OUTPUT
+        id: decide
+
+      # ---------- 编译启动器（正式版才需要） ----------
+      - name: 编译启动器
+        if: ${{ !inputs.dry_run && steps.decide.outputs.isdev == 'False' }}
+        shell: pwsh
+        run: |
+          Write-Host '=== 编译 CodexLauncher ==='
+          dotnet publish launcher/CodexLauncher.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:EnableCompressionInSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -o launcher-out
+          if ($LASTEXITCODE -ne 0) { throw "启动器编译失败" }
+
+          $exe = 'launcher-out/CodexLauncher.exe'
+          if (-not (Test-Path $exe)) { throw "没找到启动器产物" }
+          $item = Get-Item $exe
+          $h = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          Write-Host ("启动器: {0:N1} MB  sha256 {1}" -f ($item.Length / 1MB), $h)
+
+      # ---------- 下载上游离线包（正式版才需要） ----------
+      - name: 下载上游离线包
+        if: ${{ !inputs.dry_run && steps.decide.outputs.isdev == 'False' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $fe = "${{ steps.decide.outputs.fe }}"
+          $tag = "offline-v$fe"
+          Write-Host "上游: lusipad/unofficial-codex-app-offline  $tag"
+
+          # 先确认这个版本的上游 Release 存在
+          $null = gh release view $tag -R lusipad/unofficial-codex-app-offline --json assets 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            throw "上游没有 $tag 这个 Release。离线版可能还没跟上官方版本，等下一个检查周期再试。"
+          }
+
+          New-Item -ItemType Directory -Force -Path base | Out-Null
+          gh release download $tag -R lusipad/unofficial-codex-app-offline `
+            -p '*portable.zip' -D base --clobber
+          if ($LASTEXITCODE -ne 0) { throw "下载离线包失败" }
+
+          $zip = Get-ChildItem base/*.zip | Select-Object -First 1
+          if (-not $zip) { throw "没下载到 zip" }
+          Write-Host ("离线包: {0}  {1:N1} MB" -f $zip.Name, ($zip.Length / 1MB))
+
+          # 上游给了 SHA256SUMS.txt 就核对一下
+          $sums = Get-ChildItem base/SHA256SUMS.txt -ErrorAction SilentlyContinue
+          if ($sums) {
+            $line = Select-String -Path $sums.FullName -Pattern ([regex]::Escape($zip.Name)) | Select-Object -First 1
+            if ($line) {
+              $want = ($line.Line -split '\s+')[0].ToLower()
+              $have = (Get-FileHash $zip.FullName -Algorithm SHA256).Hash.ToLower()
+              if ($want -eq $have) { Write-Host "SHA256 核对通过: $have" }
+              else { throw "SHA256 不匹配。期望 $want，实际 $have" }
+            }
+          }
+
+          Write-Host '=== 解压 ==='
+          Expand-Archive -Path $zip.FullName -DestinationPath stage -Force
+
+          # 上游 zip 可能多套一层目录，找出真正含 _internal 的那层
+          $root = $null
+          if (Test-Path 'stage/_internal') { $root = 'stage' }
+          else {
+            $hit = Get-ChildItem stage -Directory | Where-Object { Test-Path (Join-Path $_.FullName '_internal') } | Select-Object -First 1
+            if ($hit) { $root = $hit.FullName }
+          }
+          if (-not $root) { throw "解压后找不到 _internal 目录，包结构和预期不一样" }
+          Write-Host "包根目录: $root"
+          "root=$root" >> $env:GITHUB_OUTPUT
+        id: base
+
+      # ---------- 组装完整包 ----------
+      - name: 组装完整包
+        if: ${{ !inputs.dry_run && steps.decide.outputs.isdev == 'False' }}
+        shell: pwsh
+        run: |
+          $root = "${{ steps.base.outputs.root }}"
+          $kernel = (Resolve-Path 'out/codex.exe').Path
+          $launcher = (Resolve-Path 'launcher-out/CodexLauncher.exe').Path
+
+          Write-Host '=== 换内核 ==='
+          $kDst = Join-Path $root '_internal/app/resources/codex.exe'
+          if (-not (Test-Path $kDst)) { throw "包内没有 codex.exe 可替换：$kDst" }
+          $oldHash = (Get-FileHash $kDst -Algorithm SHA256).Hash.ToLower()
+          Copy-Item $kernel $kDst -Force
+          $newHash = (Get-FileHash $kDst -Algorithm SHA256).Hash.ToLower()
+          Write-Host "  原: $oldHash"
+          Write-Host "  新: $newHash"
+
+          Write-Host '=== 放启动器 ==='
+          Copy-Item $launcher (Join-Path $root 'CodexLauncher.exe') -Force
+          Write-Host '  CodexLauncher.exe -> 根目录'
+
+          Write-Host '=== 生成配置模板 ==='
+          $example = Join-Path $root 'config.toml.example'
+          $lines = @(
+            '# Codex 配置模板',
+            '#',
+            '# 正常使用不需要碰这个文件。打开 CodexLauncher.exe，在「提供商与模型」页',
+            '# 里填 API Key 和端点，启动器会自动写入 %USERPROFILE%\.codex\config.toml。',
+            '#',
+            '# 想手工配置时，把本文件复制为 config.toml 再改：',
+            '#',
+            '#   copy config.toml.example %USERPROFILE%\.codex\config.toml',
+            '#',
+            '# 每个接入商一段：',
+            '#',
+            '# [model_providers.你的名字]',
+            '# name = "显示名"',
+            '# base_url = "https://api.example.com/v1"',
+            '# wire_api = "responses"',
+            '# experimental_bearer_token = "sk-..."',
+            '#',
+            '# 然后写默认模型（带供应商前缀）：',
+            '#',
+            '# model = "你的名字/模型名"',
+            '# model_provider = "你的名字"',
+            '# model_catalog_json = "C:/Users/你/.codex/model-catalogs/你的清单.json"',
+            '',
+            '# 可选的思考强度白名单（不写则用 Codex 内置的一套）：',
+            '#',
+            '# [desktop]',
+            '# enabled-reasoning-efforts = ["low", "medium", "high", "xhigh", "max"]'
+          )
+          $lines | Set-Content $example -Encoding UTF8
+          Write-Host '  config.toml.example'
+
+          Write-Host '=== 写入构建信息 ==='
+          $info = Get-Content 'out/build-info.json' -Raw | ConvertFrom-Json
+          $info | Add-Member -NotePropertyName frontendVersion -NotePropertyValue "${{ steps.decide.outputs.fe }}" -Force
+          $info | Add-Member -NotePropertyName launcherSha256 -NotePropertyValue ((Get-FileHash $launcher -Algorithm SHA256).Hash.ToLower()) -Force
+          $info | ConvertTo-Json | Set-Content (Join-Path $root 'build-info.json') -Encoding UTF8
+
+          Write-Host '=== 安全检查 ==='
+          # 绝不把用户的会话、凭据、配置打进包里
+          $forbidden = @('config.toml', 'auth.json', 'state_5.sqlite', 'thread_history_1.sqlite')
+          $bad = @()
+          foreach ($f in $forbidden) {
+            $found = Get-ChildItem $root -Recurse -Filter $f -File -ErrorAction SilentlyContinue
+            if ($found) { $bad += $found.FullName }
+          }
+          if ($bad.Count -gt 0) {
+            Write-Host '发现不该打包的文件：' -ForegroundColor Red
+            $bad | ForEach-Object { Write-Host "  $_" }
+            throw '打包中止：包含用户配置或凭据'
+          }
+          Write-Host '  未发现 config.toml / auth.json / 会话库'
+
+          Write-Host '=== 必需文件自检 ==='
+          $required = @(
+            'CodexLauncher.exe',
+            '_internal/app/ChatGPT.exe',
+            '_internal/app/resources/codex.exe',
+            'build-info.json',
+            'config.toml.example'
+          )
+          foreach ($r in $required) {
+            if (Test-Path (Join-Path $root $r)) { Write-Host "  [有] $r" }
+            else { throw "缺少必需文件：$r" }
+          }
+
+          Write-Host '=== 打 zip ==='
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          # 只发布内核：分发包在本地用 make-portable.ps1 组装。
-          # CI 上拿不到用户的离线版目录，也不该把几百 MB 的前端塞进仓库产物。
-          Compress-Archive -Path 'out/codex.exe','out/build-info.json' `
-                           -DestinationPath "dist/codex-mp-$kernelVer.zip" -Force
-          $z = Get-Item "dist/codex-mp-$kernelVer.zip"
-          Write-Host "产物: $($z.Name)  $([math]::Round($z.Length/1MB,1)) MB"
-          "zip=dist/codex-mp-$kernelVer.zip" >> $env:GITHUB_OUTPUT
-          "ver=$kernelVer" >> $env:GITHUB_OUTPUT
-          "reltag=$relTag" >> $env:GITHUB_OUTPUT
-          "relname=$relName" >> $env:GITHUB_OUTPUT
-          "isdev=$($manual.IsPresent -or [string]::IsNullOrWhiteSpace($feVer))" >> $env:GITHUB_OUTPUT
+          $fe = "${{ steps.decide.outputs.fe }}"
+          $zipName = "codex-mp-$fe.zip"
+          $zipPath = Join-Path (Resolve-Path dist).Path $zipName
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+
+          # 内容有 780 MB，用 Optimal 会跑很久，Fastest 够用
+          Compress-Archive -Path (Join-Path $root '*') -DestinationPath $zipPath -CompressionLevel Fastest
+          $z = Get-Item $zipPath
+          $zh = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
+          Write-Host ("产物: {0}  {1:N1} MB" -f $z.Name, ($z.Length / 1MB))
+          Write-Host "SHA256: $zh"
+          "zip=dist/$zipName" >> $env:GITHUB_OUTPUT
+          "zipsha=$zh"        >> $env:GITHUB_OUTPUT
+        id: assemble
+
+      # ---------- 开发版：只打内核 ----------
+      - name: 打内核包
+        if: ${{ !inputs.dry_run && steps.decide.outputs.isdev == 'True' }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $ver = "${{ steps.decide.outputs.ver }}"
+          $zipPath = "dist/codex-mp-$ver.zip"
+          Compress-Archive -Path 'out/codex.exe','out/build-info.json' -DestinationPath $zipPath -Force
+          $z = Get-Item $zipPath
+          Write-Host ("产物: {0}  {1:N1} MB" -f $z.Name, ($z.Length / 1MB))
+          "zip=$zipPath" >> $env:GITHUB_OUTPUT
+          "zipsha=" >> $env:GITHUB_OUTPUT
+        id: kpack
+
+      - name: 汇总产物路径
+        if: ${{ !inputs.dry_run }}
+        shell: pwsh
+        run: |
+          $isDev = "${{ steps.decide.outputs.isdev }}"
+          if ($isDev -eq 'True') { $zip = "${{ steps.kpack.outputs.zip }}" }
+          else                   { $zip = "${{ steps.assemble.outputs.zip }}" }
+          if (-not (Test-Path $zip)) { throw "产物不存在：$zip" }
+          $z = Get-Item $zip
+          Write-Host ("最终产物: {0}  {1:N1} MB" -f $z.Name, ($z.Length / 1MB))
+          "zip=$zip" >> $env:GITHUB_OUTPUT
           "sha=$((Get-FileHash 'out/codex.exe' -Algorithm SHA256).Hash.ToLower())" >> $env:GITHUB_OUTPUT
         id: pack
 
@@ -412,23 +617,87 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $relTag  = "${{ steps.pack.outputs.reltag }}"
-          $relName = "${{ steps.pack.outputs.relname }}"
-          $isDev   = "${{ steps.pack.outputs.isdev }}"
+          $relTag  = "${{ steps.decide.outputs.reltag }}"
+          $relName = "${{ steps.decide.outputs.relname }}"
+          $isDev   = "${{ steps.decide.outputs.isdev }}"
           $zip     = "${{ steps.pack.outputs.zip }}"
           $sha     = "${{ steps.pack.outputs.sha }}"
           $be      = "${{ needs.resolve.outputs.be_ver }}"
           $fe      = "${{ needs.resolve.outputs.fe_ver }}"
           $kTag    = "${{ needs.resolve.outputs.tag }}"
 
-          $usage = '用法：解压后把 codex.exe 覆盖到 <离线版>\_internal\app\resources\codex.exe'
-          $notes = if ($isDev -eq "True") {
-            "手动触发的内核开发版，**不是正式版**。`n`n内核：codex-cli $be`n上游 tag：$kTag`n`n$usage`n`nSHA256：$sha"
-          } else {
-            "对应官方桌面版 **$fe**。`n`n内核：codex-cli $be`n上游 tag：$kTag`n`n这一版的内核带多 provider 补丁：同一个会话里可以在不同接入商之间切换模型。`n`n$usage`n`nSHA256：$sha"
-          }
+          # PowerShell 里反引号是转义符，YAML 里也不好直接写三连反引号。
+          # 先拼好要用的片段，正文里当变量引用。
+          $NL = [Environment]::NewLine
+          $BT = [string][char]96
+          $FENCE = $BT + $BT + $BT
 
-          # 同一 tag 重编就覆盖，不保留历史内核——版本号本身就是唯一标识
+          # 行内代码：把一段文字包成 `xxx`
+          function Code($s) { return $BT + $s + $BT }
+
+          if ($isDev -eq "True") {
+            $body = @(
+              '手动触发的内核开发版，**不是正式版**，也不占正式版号。'
+              ''
+              '### 内容'
+              ''
+              '只有内核，用于调试和试版。'
+              ''
+              ('内核：' + (Code "codex-cli $be"))
+              ('上游 tag：' + (Code $kTag))
+              ''
+              '### 用法'
+              ''
+              '解压后覆盖到已有离线版的：'
+              ''
+              $FENCE
+              '<离线版目录>\_internal\app\resources\codex.exe'
+              $FENCE
+              ''
+              '覆盖前先退出 Codex。'
+              ''
+              '### SHA256'
+              ''
+              $FENCE
+              $sha
+              $FENCE
+            )
+          } else {
+            $body = @(
+              '解压即用，不需要预先装任何东西。'
+              ''
+              '### 怎么用'
+              ''
+              '1. 解压到任意目录（路径不带中文和空格更稳）'
+              ('2. 双击 ' + (Code 'CodexLauncher.exe'))
+              '3. 在「提供商与模型」页填 API Key 和端点'
+              '4. 回「启动」页点启动'
+              ''
+              ('首次运行会在 ' + (Code '%USERPROFILE%\.codex\') + ' 下建配置，不动已有会话。')
+              ''
+              '### 这个包里有什么'
+              ''
+              '| 部分 | 来源 |'
+              '|---|---|'
+              ('| 前端（ChatGPT.exe / app.asar） | 上游离线版 ' + $fe + ' |')
+              ('| 后端内核 codex.exe | 本仓库基于 ' + (Code $kTag) + ' 编译，带多 provider 补丁 |')
+              '| CodexLauncher.exe | 本仓库源码，本次编译 |'
+              ''
+              ('内核版本：' + (Code "codex-cli $be"))
+              ('对应官方桌面版：' + (Code $fe))
+              ''
+              '同一个会话里可以在不同接入商之间切换模型，会话历史不丢。'
+              ''
+              '### SHA256'
+              ''
+              $FENCE
+              $sha
+              $FENCE
+            )
+          }
+          $notes = $body -join $NL
+
+          # 同一 tag 重编就覆盖，不保留历史——版本号本身就是唯一标识
           $exists = gh release view $relTag --repo $env:GITHUB_REPOSITORY 2>$null
           if (-not $exists) {
             gh release create $relTag `

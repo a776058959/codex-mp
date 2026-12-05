@@ -1,0 +1,229 @@
+name: kernel
+
+# 手动编内核，只用来测后端改动。
+#
+# 不检查官方版本、不下载前端、不编译启动器、不发正式版。
+# 产物是一个只含内核的 zip，解压后覆盖到已有离线版的：
+#   <离线版目录>\_internal\app\resources\codex.exe
+#
+# 发正式版完整包用 release.yml，那边每天自动跑。
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'codex tag（例 rust-v0.171.0-alpha.13.2）'
+        required: true
+        default: 'rust-v0.171.0-alpha.13.2'
+      dry_run:
+        description: '只验证克隆与 overlay 覆盖，不编译'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 240
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 校验 tag 存在
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}"
+          if ([string]::IsNullOrWhiteSpace($tag)) { throw "必须指定 tag" }
+          Write-Host "目标 tag: $tag"
+
+          $remote = git ls-remote --tags https://github.com/openai/codex "refs/tags/$tag"
+          if ([string]::IsNullOrWhiteSpace($remote)) {
+            Write-Host "::error::tag $tag 在 openai/codex 不存在。可用的相近 tag："
+            git ls-remote --tags https://github.com/openai/codex "refs/tags/rust-v*" |
+              ForEach-Object { ($_ -split '\s+')[-1] } |
+              Select-Object -Last 12 | ForEach-Object { Write-Host "  $_" }
+            throw "tag 不存在"
+          }
+          Write-Host "tag 存在：$($remote.Trim())"
+
+      - name: 关闭 Windows 长路径限制
+        shell: pwsh
+        run: |
+          # codex 的 rusty_v8 子模块路径超过 260 字符
+          git config --global core.longpaths true
+          New-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem" `
+            -Name LongPathsEnabled -Value 1 -PropertyType DWORD -Force | Out-Null
+          Write-Host "longpaths 已开启"
+
+      - name: 环境信息
+        shell: pwsh
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: 浅克隆指定 tag
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}"
+          git clone --depth 1 --branch $tag https://github.com/openai/codex.git src
+          if (-not (Test-Path "src/codex-rs")) { throw "克隆后没有 codex-rs 目录" }
+          Write-Host "克隆完成"
+
+      - name: 应用 overlay 并检查冲突
+        shell: pwsh
+        run: |
+          $overlay = Resolve-Path overlay
+          $conflict = @()
+          $count = 0
+          Get-ChildItem overlay -Recurse -Filter *.rs | ForEach-Object {
+            $rel = $_.FullName.Substring($overlay.Path.Length).TrimStart('\','/')
+            $target = Join-Path "src" $rel
+            if (-not (Test-Path (Split-Path -Parent $target))) {
+              $conflict += "目标目录不存在（上游可能重构了）: $rel"
+            }
+            Copy-Item $_.FullName $target -Force
+            $count++
+            Write-Host "  覆盖 $rel"
+          }
+          if ($conflict.Count -gt 0) {
+            $conflict | ForEach-Object { Write-Host "::error::$_" }
+            throw "overlay 与上游结构不匹配，停止编译"
+          }
+          Write-Host "overlay 覆盖完成（$count 个文件）"
+
+      - name: 干跑到此为止
+        if: inputs.dry_run
+        shell: pwsh
+        run: Write-Host "dry_run=true，跳过编译。已确认：tag 存在 + 克隆成功 + overlay 无冲突"
+
+      - name: 编译 codex-cli
+        if: ${{ !inputs.dry_run }}
+        shell: pwsh
+        working-directory: src/codex-rs
+        run: |
+          # LTO 会让产物在部分机器上 STATUS_STACK_BUFFER_OVERRUN 崩溃
+          $env:CARGO_PROFILE_RELEASE_LTO = "false"
+          Write-Host "开始编译（预计 40-90 分钟）"
+          cargo build --release -p codex-cli 2>&1 | Tee-Object -FilePath ../../build.log
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "=== 编译失败，最后 60 行 ==="
+            Get-Content ../../build.log -Tail 60
+            throw "cargo build 失败"
+          }
+
+      - name: 校验并打包
+        if: ${{ !inputs.dry_run }}
+        id: pack
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}"
+          $ver = $tag -replace '^rust-v', ''
+
+          $exe = "src/codex-rs/target/release/codex.exe"
+          if (-not (Test-Path $exe)) { throw "产物不存在: $exe" }
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
+          $size = (Get-Item $exe).Length
+          $kver = & $exe --version
+
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          Copy-Item $exe out/codex.exe
+          @{
+            tag           = $tag
+            kernelVersion = $kver
+            sha256        = $hash
+            bytes         = $size
+            builtAt       = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            runId         = "${{ github.run_id }}"
+            buildSource   = 'manual-dispatch'
+          } | ConvertTo-Json | Set-Content out/build-info.json
+
+          Write-Host "内核版本: $kver"
+          Write-Host "大小: $size 字节"
+          Write-Host "SHA256: $hash"
+
+          $relTag  = "kernel-dev-$ver-r${{ github.run_number }}"
+          $relName = "内核开发版 $kver (run #${{ github.run_number }})"
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $zipPath = "dist/codex-mp-$ver.zip"
+          Compress-Archive -Path 'out/codex.exe','out/build-info.json' -DestinationPath $zipPath -Force
+          $z = Get-Item $zipPath
+
+          Write-Host ("产物: {0}  {1:N1} MB" -f $z.Name, ($z.Length / 1MB))
+
+          "reltag=$relTag"   >> $env:GITHUB_OUTPUT
+          "relname=$relName" >> $env:GITHUB_OUTPUT
+          "zip=$zipPath"     >> $env:GITHUB_OUTPUT
+          "sha=$hash"        >> $env:GITHUB_OUTPUT
+          "kver=$kver"       >> $env:GITHUB_OUTPUT
+
+      - name: 发布到 Releases
+        if: ${{ !inputs.dry_run }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $relTag  = "${{ steps.pack.outputs.reltag }}"
+          $relName = "${{ steps.pack.outputs.relname }}"
+          $zip     = "${{ steps.pack.outputs.zip }}"
+          $sha     = "${{ steps.pack.outputs.sha }}"
+          $kver    = "${{ steps.pack.outputs.kver }}"
+          $kTag    = "${{ inputs.tag }}"
+
+          # 反引号在 PowerShell 里是转义符，先拼好片段
+          $NL = [Environment]::NewLine
+          $BT = [string][char]96
+          $FENCE = $BT + $BT + $BT
+          function Code($s) { return $BT + $s + $BT }
+
+          $body = @(
+            '手动触发的内核开发版，**不是正式版**，也不占正式版号。'
+            ''
+            '### 内容'
+            ''
+            '只有内核，用于验证后端改动。'
+            ''
+            ('内核：' + (Code $kver))
+            ('上游 tag：' + (Code $kTag))
+            ''
+            '### 用法'
+            ''
+            '解压后覆盖到已有离线版的：'
+            ''
+            $FENCE
+            '<离线版目录>\_internal\app\resources\codex.exe'
+            $FENCE
+            ''
+            '覆盖前先退出 Codex。'
+            ''
+            '### SHA256'
+            ''
+            $FENCE
+            $sha
+            $FENCE
+          )
+          $notes = $body -join $NL
+
+          # 同一 tag 重编就覆盖，不保留历史
+          $exists = gh release view $relTag --repo $env:GITHUB_REPOSITORY 2>$null
+          if (-not $exists) {
+            gh release create $relTag `
+              --repo $env:GITHUB_REPOSITORY `
+              --title $relName `
+              --notes $notes
+          } else {
+            gh release edit $relTag --repo $env:GITHUB_REPOSITORY --title $relName --notes $notes
+          }
+          gh release upload $relTag $zip --repo $env:GITHUB_REPOSITORY --clobber
+          Write-Host "已发布：$relTag / $zip"
+
+      - name: 上传产物（便于排查）
+        if: ${{ !inputs.dry_run }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: codex-mp-kernel-${{ inputs.tag }}
+          path: out/
+          retention-days: 7
+          if-no-files-found: error

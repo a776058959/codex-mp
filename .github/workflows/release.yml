@@ -1,30 +1,26 @@
-name: build
+name: release
 
-# 在 GitHub 上编译带多 provider 补丁的 codex.exe
+# 正式版：每天检查官方桌面版有没有更新，有就编一套解压即用的完整包发出去。
 #
-# 全自动流程（schedule 触发）：
-#   1. HEAD 官方 MSIX 取 ETag，和 versions.json 最后一条对比
+# 流程：
+#   1. HEAD 官方 MSIX 取 ETag，和 versions.json 最后一条比对
 #   2. ETag 没变 → 直接结束，不下载不编译
-#   3. ETag 变了 → 下 MSIX，解出前端版本(AppxManifest)与后端版本(codex.exe --version)
+#   3. ETag 变了 → 下 MSIX，解出前端版本（AppxManifest）与后端版本（codex.exe --version）
 #   4. 用后端版本拼 codex tag，验证该 tag 在 openai/codex 真实存在
-#   5. 前后端版本都能对上 → 编译；任一不通过 → 报告卡在哪一步并结束
+#   5. 前后端版本都对上 → 编译内核 + 编译启动器；任一失败 → 报出卡在哪一步
+#   6. 按前端版本去上游离线版仓库找匹配的 portable.zip
+#      找不到 → 结束。第二天再检查时上游大概率已经跟上，不必自己做离线化
+#   7. 换内核、放启动器、生成模板、两项自检
+#   8. 发正式版 Release，标题与版本按官方桌面版的格式
 #
-# 手动触发可跳过检测直接编指定 tag（用于验证或补编）。
+# 只想单独编内核试后端改动，用 kernel.yml，那边不碰前端也不发正式版。
 
 on:
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: 'codex tag（留空则走自动检测）'
-        required: false
-        default: ''
-      dry_run:
-        description: '只验证拉取+覆盖，不编译'
-        type: boolean
-        default: false
   schedule:
     # 每天 UTC 04:00 = 北京时间 12:00
     - cron: '0 4 * * *'
+  workflow_dispatch:
+    # 允许手动补跑，但走的仍是正式版完整流程（不做 dry run）
 
 permissions:
   contents: write
@@ -57,7 +53,7 @@ jobs:
           $h = Invoke-WebRequest -Uri $env:MSIX_URL -Method Head -UseBasicParsing -TimeoutSec 60
           $etag = $h.Headers['ETag']
           if ($etag -is [array]) { $etag = $etag[0] }
-          # HTTP ETag 自带双引号（"0x8DF..."），去掉——否则插值进脚本会破坏语法
+          # HTTP ETag 自带双引号（"0x8DF..."），去掉
           $etag = "$etag".Trim('"')
           Write-Host "远端 ETag: $etag"
           "etag=$etag" >> $env:GITHUB_OUTPUT
@@ -72,25 +68,14 @@ jobs:
           Write-Host "已知 ETag: $etag  (版本 $($last.offlineVersion))"
           "etag=$etag" >> $env:GITHUB_OUTPUT
 
-      - name: 判断是否需要继续
+      - name: 判断要不要继续
         id: gate
         shell: pwsh
         run: |
           $remoteEtag = "${{ steps.remote.outputs.etag }}"
           $localEtag  = "${{ steps.local.outputs.etag }}"
-          $manualTag  = "${{ inputs.tag }}"
 
-          # 注意：本步骤用 exit 0 退出，不用 return —— return 会带上非零退出码让 step 判失败
-          "manual_tag=" >> $env:GITHUB_OUTPUT
-
-          # 手动指定了 tag → 跳过检测
-          if ("${{ github.event_name }}" -eq "workflow_dispatch" -and $manualTag -ne "") {
-            Write-Host "手动指定 tag: $manualTag"
-            "go=true" >> $env:GITHUB_OUTPUT
-            "manual_tag=$manualTag" >> $env:GITHUB_OUTPUT
-            exit 0
-          }
-
+          # 用 exit 0 退出，不用 return —— return 会带上非零退出码让 step 判失败
           if ([string]::IsNullOrEmpty($remoteEtag)) {
             Write-Host "取不到远端 ETag，中止"
             "go=false" >> $env:GITHUB_OUTPUT
@@ -108,7 +93,7 @@ jobs:
           exit 0
 
       - name: 下载 MSIX
-        if: steps.gate.outputs.go == 'true' && steps.gate.outputs.manual_tag == ''
+        if: steps.gate.outputs.go == 'true'
         shell: pwsh
         run: |
           Write-Host "下载 $env:MSIX_URL"
@@ -119,7 +104,7 @@ jobs:
           Write-Host "下载完成: $mb MB, 耗时 $([math]::Round($sw.Elapsed.TotalSeconds)) 秒"
 
       - name: 解包读前后端版本
-        if: steps.gate.outputs.go == 'true' && steps.gate.outputs.manual_tag == ''
+        if: steps.gate.outputs.go == 'true'
         id: probe
         shell: pwsh
         run: |
@@ -167,7 +152,7 @@ jobs:
           "be_ver=$beVer" >> $env:GITHUB_OUTPUT
 
       - name: 验证对应 tag 存在
-        if: steps.gate.outputs.go == 'true' && steps.gate.outputs.manual_tag == ''
+        if: steps.gate.outputs.go == 'true'
         id: tagcheck
         shell: pwsh
         run: |
@@ -193,31 +178,19 @@ jobs:
         id: decide
         shell: pwsh
         run: |
-          $go      = "${{ steps.gate.outputs.go }}"
-          $manual  = "${{ steps.gate.outputs.manual_tag }}"
-          $tagOk   = "${{ steps.tagcheck.outputs.ok }}"
-          $tag     = "${{ steps.tagcheck.outputs.tag }}"
-          $feVer   = "${{ steps.probe.outputs.fe_ver }}"
-          $beVer   = "${{ steps.probe.outputs.be_ver }}"
-          $etag    = "${{ steps.remote.outputs.etag }}"
+          $go    = "${{ steps.gate.outputs.go }}"
+          $tagOk = "${{ steps.tagcheck.outputs.ok }}"
+          $tag   = "${{ steps.tagcheck.outputs.tag }}"
+          $feVer = "${{ steps.probe.outputs.fe_ver }}"
+          $beVer = "${{ steps.probe.outputs.be_ver }}"
+          $etag  = "${{ steps.remote.outputs.etag }}"
 
-          # 注意：本步骤用 exit 0 退出，不用 return
+          # 用 exit 0 退出，不用 return
           if ($go -ne "true") {
             $r = "${{ steps.gate.outputs.reason }}"
             Write-Host "不编译：$r"
             "build=false" >> $env:GITHUB_OUTPUT
             "reason=$r" >> $env:GITHUB_OUTPUT
-            exit 0
-          }
-
-          if ($manual -ne "") {
-            Write-Host "手动模式，直接编 $manual"
-            "build=true" >> $env:GITHUB_OUTPUT
-            "tag=$manual" >> $env:GITHUB_OUTPUT
-            "reason=手动指定 tag" >> $env:GITHUB_OUTPUT
-            "fe_ver=" >> $env:GITHUB_OUTPUT
-            "be_ver=" >> $env:GITHUB_OUTPUT
-            "etag=$etag" >> $env:GITHUB_OUTPUT
             exit 0
           }
 
@@ -257,7 +230,7 @@ jobs:
           "@ | Write-Host
 
   # ---------------------------------------------------------------
-  # 第二步：编译
+  # 第二步：编译内核与启动器
   # ---------------------------------------------------------------
   build:
     needs: resolve
@@ -297,6 +270,7 @@ jobs:
         run: |
           $overlay = Resolve-Path overlay
           $conflict = @()
+          $count = 0
           Get-ChildItem overlay -Recurse -Filter *.rs | ForEach-Object {
             $rel = $_.FullName.Substring($overlay.Path.Length).TrimStart('\','/')
             $target = Join-Path "src" $rel
@@ -304,21 +278,16 @@ jobs:
               $conflict += "目标目录不存在（上游可能重构了）: $rel"
             }
             Copy-Item $_.FullName $target -Force
+            $count++
             Write-Host "  覆盖 $rel"
           }
           if ($conflict.Count -gt 0) {
             $conflict | ForEach-Object { Write-Host "::error::$_" }
             throw "overlay 与上游结构不匹配，停止编译"
           }
-          Write-Host "overlay 覆盖完成（8 个文件）"
-
-      - name: 干跑模式到此为止
-        if: inputs.dry_run
-        shell: pwsh
-        run: Write-Host "dry_run=true，跳过编译。已确认：克隆成功 + overlay 无冲突"
+          Write-Host "overlay 覆盖完成（$count 个文件）"
 
       - name: 编译 codex-cli
-        if: ${{ !inputs.dry_run }}
         shell: pwsh
         working-directory: src/codex-rs
         run: |
@@ -332,9 +301,8 @@ jobs:
             throw "cargo build 失败"
           }
 
-      - name: 校验产物
-        if: ${{ !inputs.dry_run }}
-        id: artifact
+      - name: 校验内核产物
+        id: kernel
         shell: pwsh
         run: |
           $exe = "src/codex-rs/target/release/codex.exe"
@@ -345,66 +313,20 @@ jobs:
           New-Item -ItemType Directory -Force -Path out | Out-Null
           Copy-Item $exe out/codex.exe
           @{
-            tag           = "${{ needs.resolve.outputs.tag }}"
-            kernelVersion = $ver
-            frontendVersion = "${{ needs.resolve.outputs.fe_ver }}"
-            msixEtag      = "${{ needs.resolve.outputs.etag }}"
-            sha256        = $hash
-            bytes         = $size
-            builtAt       = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
-            runId         = "${{ github.run_id }}"
+            tag              = "${{ needs.resolve.outputs.tag }}"
+            kernelVersion    = $ver
+            frontendVersion  = "${{ needs.resolve.outputs.fe_ver }}"
+            msixEtag         = "${{ needs.resolve.outputs.etag }}"
+            sha256           = $hash
+            bytes            = $size
+            builtAt          = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            runId            = "${{ github.run_id }}"
           } | ConvertTo-Json | Set-Content out/build-info.json
           Write-Host "版本: $ver"
           Write-Host "大小: $size 字节"
           Write-Host "SHA256: $hash"
-          "sha=$hash" >> $env:GITHUB_OUTPUT
-          "bytes=$size" >> $env:GITHUB_OUTPUT
-          "ver=$ver" >> $env:GITHUB_OUTPUT
 
-      - name: 判定发布类型
-        if: ${{ !inputs.dry_run }}
-        shell: pwsh
-        run: |
-          # 两条发布线，故意分开，不混：
-          #
-          #   正式版（schedule 触发，官方桌面版真有新版）
-          #     tag    = v<桌面版版本号>            例 v26.1120.6357.0
-          #     产物   = 解压即用的完整包
-          #              咱们编译的内核 + 上游离线包全部内容 + 咱们的启动器
-          #     命名依据是「桌面版版本号」，因为检测新版检测的就是它
-          #
-          #   手动版（workflow_dispatch 编指定 tag）
-          #     tag    = kernel-dev-<内核版本>-r<run号>
-          #     产物   = 只有内核，给开发/试版用，不占正式版号
-          #
-          $kernelTag = "${{ needs.resolve.outputs.tag }}"
-          $kernelVer = $kernelTag -replace '^rust-v', ''
-          $feVer     = "${{ needs.resolve.outputs.fe_ver }}"
-          $manual    = "${{ github.event_name }}" -eq "workflow_dispatch"
-          $isDev     = $manual -or [string]::IsNullOrWhiteSpace($feVer)
-
-          if ($isDev) {
-            $relTag  = "kernel-dev-$kernelVer-r${{ github.run_number }}"
-            $relName = "内核开发版 $kernelVer (run #${{ github.run_number }})"
-          } else {
-            $relTag  = "v$feVer"
-            # 标题按官方桌面版的命名格式：ChatGPT <版本号>；后缀标明这是带补丁的版本
-            $relName = "ChatGPT $feVer (codex-mp)"
-          }
-
-          Write-Host "发布 tag : $relTag"
-          Write-Host "发布类型 : $(if ($isDev) {'内核开发版'} else {'完整分发包'})"
-
-          "ver=$kernelVer"    >> $env:GITHUB_OUTPUT
-          "fe=$feVer"         >> $env:GITHUB_OUTPUT
-          "reltag=$relTag"    >> $env:GITHUB_OUTPUT
-          "relname=$relName"  >> $env:GITHUB_OUTPUT
-          "isdev=$isDev"      >> $env:GITHUB_OUTPUT
-        id: decide
-
-      # ---------- 编译启动器（正式版才需要） ----------
       - name: 编译启动器
-        if: ${{ !inputs.dry_run && steps.decide.outputs.isdev == 'False' }}
         shell: pwsh
         run: |
           Write-Host '=== 编译 CodexLauncher ==='
@@ -422,33 +344,46 @@ jobs:
           $h = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLower()
           Write-Host ("启动器: {0:N1} MB  sha256 {1}" -f ($item.Length / 1MB), $h)
 
-      # ---------- 下载上游离线包（正式版才需要） ----------
-      - name: 下载上游离线包
-        if: ${{ !inputs.dry_run && steps.decide.outputs.isdev == 'False' }}
+      # ---------- 取上游离线包 ----------
+      - name: 取上游离线包
+        id: base
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $fe = "${{ steps.decide.outputs.fe }}"
+          $fe = "${{ needs.resolve.outputs.fe_ver }}"
           $tag = "offline-v$fe"
           Write-Host "上游: lusipad/unofficial-codex-app-offline  $tag"
 
-          # 先确认这个版本的上游 Release 存在
+          # 只按前端版本精确匹配。匹配不到就结束 —— 第二天再检查时上游大概率已经跟上，
+          # 自己做离线化处理（重打包 msix + 打 asar 补丁）不值得为等一天而引入。
           $null = gh release view $tag -R lusipad/unofficial-codex-app-offline --json assets 2>$null
           if ($LASTEXITCODE -ne 0) {
-            throw "上游没有 $tag 这个 Release。离线版可能还没跟上官方版本，等下一个检查周期再试。"
+            Write-Host "::warning::上游还没有 $tag，本次不发布完整包。等上游跟上后次日会自动重试。"
+            Write-Host "上游现有最近的版本："
+            gh release list -R lusipad/unofficial-codex-app-offline -L 5
+            "ok=false" >> $env:GITHUB_OUTPUT
+            exit 0
           }
 
           New-Item -ItemType Directory -Force -Path base | Out-Null
           gh release download $tag -R lusipad/unofficial-codex-app-offline `
             -p '*portable.zip' -D base --clobber
-          if ($LASTEXITCODE -ne 0) { throw "下载离线包失败" }
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::warning::下载离线包失败，本次不发布完整包。"
+            "ok=false" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
 
           $zip = Get-ChildItem base/*.zip | Select-Object -First 1
-          if (-not $zip) { throw "没下载到 zip" }
+          if (-not $zip) {
+            Write-Host "::warning::没下载到 zip，本次不发布完整包。"
+            "ok=false" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
           Write-Host ("离线包: {0}  {1:N1} MB" -f $zip.Name, ($zip.Length / 1MB))
 
-          # 上游给了 SHA256SUMS.txt 就核对一下
+          # 上游给了 SHA256SUMS.txt 就核对
           $sums = Get-ChildItem base/SHA256SUMS.txt -ErrorAction SilentlyContinue
           if ($sums) {
             $line = Select-String -Path $sums.FullName -Pattern ([regex]::Escape($zip.Name)) | Select-Object -First 1
@@ -456,7 +391,11 @@ jobs:
               $want = ($line.Line -split '\s+')[0].ToLower()
               $have = (Get-FileHash $zip.FullName -Algorithm SHA256).Hash.ToLower()
               if ($want -eq $have) { Write-Host "SHA256 核对通过: $have" }
-              else { throw "SHA256 不匹配。期望 $want，实际 $have" }
+              else {
+                Write-Host "::warning::离线包 SHA256 不匹配（期望 $want，实际 $have），本次不发布。"
+                "ok=false" >> $env:GITHUB_OUTPUT
+                exit 0
+              }
             }
           }
 
@@ -470,14 +409,19 @@ jobs:
             $hit = Get-ChildItem stage -Directory | Where-Object { Test-Path (Join-Path $_.FullName '_internal') } | Select-Object -First 1
             if ($hit) { $root = $hit.FullName }
           }
-          if (-not $root) { throw "解压后找不到 _internal 目录，包结构和预期不一样" }
+          if (-not $root) {
+            Write-Host "::warning::解压后找不到 _internal 目录，包结构和预期不一样，本次不发布。"
+            "ok=false" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
           Write-Host "包根目录: $root"
+          "ok=true" >> $env:GITHUB_OUTPUT
           "root=$root" >> $env:GITHUB_OUTPUT
-        id: base
+          "zipname=$($zip.Name)" >> $env:GITHUB_OUTPUT
 
       # ---------- 组装完整包 ----------
       - name: 组装完整包
-        if: ${{ !inputs.dry_run && steps.decide.outputs.isdev == 'False' }}
+        if: steps.base.outputs.ok == 'true'
         shell: pwsh
         run: |
           $root = "${{ steps.base.outputs.root }}"
@@ -487,11 +431,9 @@ jobs:
           Write-Host '=== 换内核 ==='
           $kDst = Join-Path $root '_internal/app/resources/codex.exe'
           if (-not (Test-Path $kDst)) { throw "包内没有 codex.exe 可替换：$kDst" }
-          $oldHash = (Get-FileHash $kDst -Algorithm SHA256).Hash.ToLower()
+          Write-Host "  原: $((Get-FileHash $kDst -Algorithm SHA256).Hash.ToLower())"
           Copy-Item $kernel $kDst -Force
-          $newHash = (Get-FileHash $kDst -Algorithm SHA256).Hash.ToLower()
-          Write-Host "  原: $oldHash"
-          Write-Host "  新: $newHash"
+          Write-Host "  新: $((Get-FileHash $kDst -Algorithm SHA256).Hash.ToLower())"
 
           Write-Host '=== 放启动器 ==='
           Copy-Item $launcher (Join-Path $root 'CodexLauncher.exe') -Force
@@ -533,8 +475,9 @@ jobs:
 
           Write-Host '=== 写入构建信息 ==='
           $info = Get-Content 'out/build-info.json' -Raw | ConvertFrom-Json
-          $info | Add-Member -NotePropertyName frontendVersion -NotePropertyValue "${{ steps.decide.outputs.fe }}" -Force
+          $info | Add-Member -NotePropertyName frontendVersion -NotePropertyValue "${{ needs.resolve.outputs.fe_ver }}" -Force
           $info | Add-Member -NotePropertyName launcherSha256 -NotePropertyValue ((Get-FileHash $launcher -Algorithm SHA256).Hash.ToLower()) -Force
+          $info | Add-Member -NotePropertyName offlineBase -NotePropertyValue "${{ steps.base.outputs.zipname }}" -Force
           $info | ConvertTo-Json | Set-Content (Join-Path $root 'build-info.json') -Encoding UTF8
 
           Write-Host '=== 安全检查 ==='
@@ -568,12 +511,12 @@ jobs:
 
           Write-Host '=== 打 zip ==='
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $fe = "${{ steps.decide.outputs.fe }}"
+          $fe = "${{ needs.resolve.outputs.fe_ver }}"
           $zipName = "codex-mp-$fe.zip"
           $zipPath = Join-Path (Resolve-Path dist).Path $zipName
           if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
 
-          # 内容有 780 MB，用 Optimal 会跑很久，Fastest 够用
+          # 内容有 700 MB 以上，用 Optimal 会跑很久，Fastest 够用
           Compress-Archive -Path (Join-Path $root '*') -DestinationPath $zipPath -CompressionLevel Fastest
           $z = Get-Item $zipPath
           $zh = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
@@ -583,119 +526,63 @@ jobs:
           "zipsha=$zh"        >> $env:GITHUB_OUTPUT
         id: assemble
 
-      # ---------- 开发版：只打内核 ----------
-      - name: 打内核包
-        if: ${{ !inputs.dry_run && steps.decide.outputs.isdev == 'True' }}
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          $ver = "${{ steps.decide.outputs.ver }}"
-          $zipPath = "dist/codex-mp-$ver.zip"
-          Compress-Archive -Path 'out/codex.exe','out/build-info.json' -DestinationPath $zipPath -Force
-          $z = Get-Item $zipPath
-          Write-Host ("产物: {0}  {1:N1} MB" -f $z.Name, ($z.Length / 1MB))
-          "zip=$zipPath" >> $env:GITHUB_OUTPUT
-          "zipsha=" >> $env:GITHUB_OUTPUT
-        id: kpack
-
-      - name: 汇总产物路径
-        if: ${{ !inputs.dry_run }}
-        shell: pwsh
-        run: |
-          $isDev = "${{ steps.decide.outputs.isdev }}"
-          if ($isDev -eq 'True') { $zip = "${{ steps.kpack.outputs.zip }}" }
-          else                   { $zip = "${{ steps.assemble.outputs.zip }}" }
-          if (-not (Test-Path $zip)) { throw "产物不存在：$zip" }
-          $z = Get-Item $zip
-          Write-Host ("最终产物: {0}  {1:N1} MB" -f $z.Name, ($z.Length / 1MB))
-          "zip=$zip" >> $env:GITHUB_OUTPUT
-          "sha=$((Get-FileHash 'out/codex.exe' -Algorithm SHA256).Hash.ToLower())" >> $env:GITHUB_OUTPUT
-        id: pack
-
-      - name: 发布到 Releases
-        if: ${{ !inputs.dry_run }}
+      # ---------- 发布 ----------
+      - name: 发布正式版
+        if: steps.base.outputs.ok == 'true'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $relTag  = "${{ steps.decide.outputs.reltag }}"
-          $relName = "${{ steps.decide.outputs.relname }}"
-          $isDev   = "${{ steps.decide.outputs.isdev }}"
-          $zip     = "${{ steps.pack.outputs.zip }}"
-          $sha     = "${{ steps.pack.outputs.sha }}"
-          $be      = "${{ needs.resolve.outputs.be_ver }}"
-          $fe      = "${{ needs.resolve.outputs.fe_ver }}"
-          $kTag    = "${{ needs.resolve.outputs.tag }}"
+          $fe   = "${{ needs.resolve.outputs.fe_ver }}"
+          $be   = "${{ needs.resolve.outputs.be_ver }}"
+          $kTag = "${{ needs.resolve.outputs.tag }}"
+          $zip  = "${{ steps.assemble.outputs.zip }}"
+          $sha  = "${{ steps.assemble.outputs.zipsha }}"
+          $base = "${{ steps.base.outputs.zipname }}"
 
-          # PowerShell 里反引号是转义符，YAML 里也不好直接写三连反引号。
-          # 先拼好要用的片段，正文里当变量引用。
+          # 标题按官方桌面版的命名格式
+          $relTag  = "v$fe"
+          $relName = "ChatGPT $fe (codex-mp)"
+
+          # PowerShell 里反引号是转义符，YAML 里也不好直接写三连反引号，
+          # 先拼好片段，正文里当变量引用。
           $NL = [Environment]::NewLine
           $BT = [string][char]96
           $FENCE = $BT + $BT + $BT
-
-          # 行内代码：把一段文字包成 `xxx`
           function Code($s) { return $BT + $s + $BT }
 
-          if ($isDev -eq "True") {
-            $body = @(
-              '手动触发的内核开发版，**不是正式版**，也不占正式版号。'
-              ''
-              '### 内容'
-              ''
-              '只有内核，用于调试和试版。'
-              ''
-              ('内核：' + (Code "codex-cli $be"))
-              ('上游 tag：' + (Code $kTag))
-              ''
-              '### 用法'
-              ''
-              '解压后覆盖到已有离线版的：'
-              ''
-              $FENCE
-              '<离线版目录>\_internal\app\resources\codex.exe'
-              $FENCE
-              ''
-              '覆盖前先退出 Codex。'
-              ''
-              '### SHA256'
-              ''
-              $FENCE
-              $sha
-              $FENCE
-            )
-          } else {
-            $body = @(
-              '解压即用，不需要预先装任何东西。'
-              ''
-              '### 怎么用'
-              ''
-              '1. 解压到任意目录（路径不带中文和空格更稳）'
-              ('2. 双击 ' + (Code 'CodexLauncher.exe'))
-              '3. 在「提供商与模型」页填 API Key 和端点'
-              '4. 回「启动」页点启动'
-              ''
-              ('首次运行会在 ' + (Code '%USERPROFILE%\.codex\') + ' 下建配置，不动已有会话。')
-              ''
-              '### 这个包里有什么'
-              ''
-              '| 部分 | 来源 |'
-              '|---|---|'
-              ('| 前端（ChatGPT.exe / app.asar） | 上游离线版 ' + $fe + ' |')
-              ('| 后端内核 codex.exe | 本仓库基于 ' + (Code $kTag) + ' 编译，带多 provider 补丁 |')
-              '| CodexLauncher.exe | 本仓库源码，本次编译 |'
-              ''
-              ('内核版本：' + (Code "codex-cli $be"))
-              ('对应官方桌面版：' + (Code $fe))
-              ''
-              '同一个会话里可以在不同接入商之间切换模型，会话历史不丢。'
-              ''
-              '### SHA256'
-              ''
-              $FENCE
-              $sha
-              $FENCE
-            )
-          }
+          $body = @(
+            '解压即用，不需要预先装任何东西。'
+            ''
+            '### 怎么用'
+            ''
+            '1. 解压到任意目录（路径不带中文和空格更稳）'
+            ('2. 双击 ' + (Code 'CodexLauncher.exe'))
+            '3. 在「提供商与模型」页填 API Key 和端点'
+            '4. 回「启动」页点启动'
+            ''
+            ('首次运行会在 ' + (Code '%USERPROFILE%\.codex\') + ' 下建配置，不动已有会话。')
+            ''
+            '### 这个包里有什么'
+            ''
+            '| 部分 | 来源 |'
+            '|---|---|'
+            ('| 前端（ChatGPT.exe / app.asar / 技能集） | 上游离线版 ' + $fe + '，原样保留 |')
+            ('| 后端内核 codex.exe | 本仓库基于 ' + (Code $kTag) + ' 编译，带多 provider 补丁 |')
+            '| CodexLauncher.exe | 本仓库源码，本次编译 |'
+            ''
+            ('内核版本：' + (Code "codex-cli $be"))
+            ('对应官方桌面版：' + (Code $fe))
+            ('离线包基底：' + (Code $base))
+            ''
+            '同一个会话里可以在不同接入商之间切换模型，会话历史不丢。'
+            ''
+            '### 校验'
+            ''
+            $FENCE
+            $sha
+            $FENCE
+          )
           $notes = $body -join $NL
 
           # 同一 tag 重编就覆盖，不保留历史——版本号本身就是唯一标识
@@ -711,21 +598,20 @@ jobs:
           gh release upload $relTag $zip --repo $env:GITHUB_REPOSITORY --clobber
           Write-Host "已发布：$relTag / $zip"
 
-      - name: 上传产物（临时保留，便于排查）
-        if: ${{ !inputs.dry_run }}
+      - name: 上传内核产物（便于排查）
         uses: actions/upload-artifact@v4
         with:
-          name: codex-mp-${{ needs.resolve.outputs.tag }}
+          name: codex-mp-kernel-${{ needs.resolve.outputs.tag }}
           path: out/
           retention-days: 7
           if-no-files-found: error
 
   # ---------------------------------------------------------------
-  # 第三步：编译成功后把新版本记进 versions.json
+  # 第三步：发布成功后把新版本记进 versions.json
   # ---------------------------------------------------------------
   record:
     needs: [resolve, build]
-    if: needs.resolve.outputs.build == 'true' && !inputs.dry_run
+    if: needs.resolve.outputs.build == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

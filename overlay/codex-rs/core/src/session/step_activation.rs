@@ -309,16 +309,25 @@ impl Session {
                 .then(|| prefix.to_string())
         });
 
-        // Vendors only accept the bare model id, so drop the ownership tag before the request
-        // is built. An untagged slug is passed through unchanged.
-        let model = model.map(|slug| match owning_provider.as_deref() {
-            Some(provider_id) => slug
-                .strip_prefix(provider_id)
-                .and_then(|rest| rest.strip_prefix('/'))
-                .map(str::to_string)
-                .unwrap_or(slug),
-            None => slug,
-        });
+        // [MULTI-PROVIDER] Keep the full "<provider>/<model>" slug here.
+        //
+        // This used to strip the ownership tag, on the assumption that every downstream
+        // consumer wanted the bare id. That broke two things:
+        //
+        // * `models_manager::get_model_info` matches catalog slugs exactly (or by the
+        //   candidate being a prefix of the requested model), so a bare id stopped
+        //   resolving and the turn silently fell back to a synthetic model with no
+        //   context window and no reasoning levels.
+        // * `ModelClient::retarget_from_slug` splits on '/' to decide which provider the
+        //   request goes to. With the tag already removed it returned None, which removed
+        //   the per-request retarget and left the turn pointing at whatever provider the
+        //   session was created with — so the first message after switching vendors went
+        //   to the old endpoint.
+        //
+        // Stripping now happens in exactly one place: `build_responses_request`, which
+        // calls `retarget_from_slug` and puts the returned bare id in the payload. That
+        // keeps "which provider" and "which model id on the wire" atomic, and leaves the
+        // catalog lookup with the tagged slug it expects.
 
         // [MULTI-PROVIDER] Point the model client at the provider that serves the requested
         // model. The merged catalog can offer models from several vendors, so a turn that picks

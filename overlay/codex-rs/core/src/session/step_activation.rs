@@ -296,11 +296,16 @@ impl Session {
             service_tier,
         } = update;
 
-        // [MULTI-PROVIDER] Work out which provider serves the requested model. The desktop
-        // picker only sends the catalog slug, so the "<provider>/<model>" tag is usually the
-        // only signal available; an explicit model_provider still wins when it is present.
-        let owning_provider = model_provider.clone().or_else(|| {
-            let slug = model.as_deref()?;
+        // [MULTI-PROVIDER] Work out which provider serves the requested model.
+        //
+        // The slug prefix wins. The desktop shell pins `model_provider_id` to whatever the
+        // session was created with and never updates it when the user picks a model from
+        // another vendor — a session born on `apigoto` keeps sending `apigoto` even after the
+        // picker switches to `opencode-go/...`. Letting that explicit value win made the prefix
+        // check dead code, so the request went out with the wrong provider tag and every
+        // switch between vendors failed. Resolve from the slug first, and only fall back to
+        // the explicit value when the slug carries no recognised prefix.
+        let slug_provider = model.as_deref().and_then(|slug| {
             let (prefix, _) = slug.split_once('/')?;
             turn_context
                 .config
@@ -308,6 +313,7 @@ impl Session {
                 .contains_key(prefix)
                 .then(|| prefix.to_string())
         });
+        let owning_provider = slug_provider.or_else(|| model_provider.clone());
 
         // Vendors only accept the bare model id, so drop the ownership tag before the request
         // is built. An untagged slug is passed through unchanged.

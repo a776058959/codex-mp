@@ -386,7 +386,8 @@ jobs:
             $relName = "内核开发版 $kernelVer (run #${{ github.run_number }})"
           } else {
             $relTag = "v$feVer"
-            $relName = "Codex 多提供商 $feVer"
+            # 标题按官方桌面版的命名格式：ChatGPT <版本号>；后缀标明这是带补丁的版本
+            $relName = "ChatGPT $feVer (codex-mp)"
           }
           Write-Host "发布 tag: $relTag"
 

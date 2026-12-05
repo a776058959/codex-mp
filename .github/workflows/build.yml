@@ -361,13 +361,59 @@ jobs:
           "bytes=$size" >> $env:GITHUB_OUTPUT
           "ver=$ver" >> $env:GITHUB_OUTPUT
 
-      - name: 上传产物
+      - name: 打成分发包
+        if: ${{ !inputs.dry_run }}
+        shell: pwsh
+        run: |
+          # 把编译产物打成"解压即用"的 zip：离线版目录 + 我们的 codex.exe
+          # 离线版本体从发布好的离线包取，不做二次分发
+          $tag = "${{ needs.resolve.outputs.tag }}"
+          $ver = $tag -replace '^rust-v', ''
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          # 只发布内核：分发包在本地用 make-portable.ps1 组装。
+          # CI 上拿不到用户的离线版目录，也不该把几百 MB 的前端塞进仓库产物。
+          Compress-Archive -Path 'out/codex.exe','out/build-info.json' `
+                           -DestinationPath "dist/codex-mp-$ver.zip" -Force
+          $z = Get-Item "dist/codex-mp-$ver.zip"
+          Write-Host "分发包: $($z.Name)  $([math]::Round($z.Length/1MB,1)) MB"
+          "zip=dist/codex-mp-$ver.zip" >> $env:GITHUB_OUTPUT
+          "ver=$ver" >> $env:GITHUB_OUTPUT
+          "sha=$((Get-FileHash 'out/codex.exe' -Algorithm SHA256).Hash.ToLower())" >> $env:GITHUB_OUTPUT
+        id: pack
+
+      - name: 发布到 Releases
+        if: ${{ !inputs.dry_run }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag     = "${{ needs.resolve.outputs.tag }}"
+          $ver     = "${{ steps.pack.outputs.ver }}"
+          $tagName = "kernel-$ver"
+          $zip     = "${{ steps.pack.outputs.zip }}"
+          $sha     = "${{ steps.pack.outputs.sha }}"
+          $be      = "${{ needs.resolve.outputs.be_ver }}"
+          $fe      = "${{ needs.resolve.outputs.fe_ver }}"
+
+          # 没有就建，有就补传（重跑不会报 already exists）
+          $exists = gh release view $tagName --repo $env:GITHUB_REPOSITORY 2>$null
+          if (-not $exists) {
+            gh release create $tagName `
+              --repo $env:GITHUB_REPOSITORY `
+              --title "Codex 多提供商内核 $be" `
+              --notes "codex-cli $be 源码编出的 codex.exe，带多 provider 补丁：同一会话内可在不同接入商之间切换模型。`n`n前端版本：$fe`n上游 tag：$tag`n`n用法：解压后把 codex.exe 覆盖到 `<离线版>\`_internal\app\resources\codex.exe`。`n`nSHA256：$sha"
+          }
+          gh release upload $tagName $zip --repo $env:GITHUB_REPOSITORY --clobber
+          Write-Host "已发布：$tagName / $zip"
+
+      - name: 上传产物（临时保留，便于排查）
         if: ${{ !inputs.dry_run }}
         uses: actions/upload-artifact@v4
         with:
           name: codex-mp-${{ needs.resolve.outputs.tag }}
           path: out/
-          retention-days: 90
+          retention-days: 7
           if-no-files-found: error
 
   # ---------------------------------------------------------------

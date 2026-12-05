@@ -365,20 +365,43 @@ jobs:
         if: ${{ !inputs.dry_run }}
         shell: pwsh
         run: |
-          # 把编译产物打成"解压即用"的 zip：离线版目录 + 我们的 codex.exe
-          # 离线版本体从发布好的离线包取，不做二次分发
-          $tag = "${{ needs.resolve.outputs.tag }}"
-          $ver = $tag -replace '^rust-v', ''
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          # 发布两类东西，故意分开放，不混：
+          #
+          #   正式版（schedule 触发，官方桌面版真有新版）
+          #     tag  = v<前端版本>           例 v26.1120.6357.0
+          #     内容 = 前端版本 + 后端内核；将来分发包齐了也放这里
+          #     命名依据是「桌面版版本号」，因为检测新版检测的就是它
+          #
+          #   手动版（workflow_dispatch 编指定 tag）
+          #     tag  = kernel-dev-<内核版本>-r<run号>
+          #     内容 = 只有内核，给开发/试版用，不占正式版号
+          #
+          $kernelTag = "${{ needs.resolve.outputs.tag }}"
+          $kernelVer = $kernelTag -replace '^rust-v', ''
+          $feVer     = "${{ needs.resolve.outputs.fe_ver }}"
+          $manual    = "${{ github.event_name }}" -eq "workflow_dispatch"
 
+          if ($manual -or [string]::IsNullOrWhiteSpace($feVer)) {
+            $relTag = "kernel-dev-$kernelVer-r${{ github.run_number }}"
+            $relName = "内核开发版 $kernelVer (run #${{ github.run_number }})"
+          } else {
+            $relTag = "v$feVer"
+            $relName = "Codex 多提供商 $feVer"
+          }
+          Write-Host "发布 tag: $relTag"
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
           # 只发布内核：分发包在本地用 make-portable.ps1 组装。
           # CI 上拿不到用户的离线版目录，也不该把几百 MB 的前端塞进仓库产物。
           Compress-Archive -Path 'out/codex.exe','out/build-info.json' `
-                           -DestinationPath "dist/codex-mp-$ver.zip" -Force
-          $z = Get-Item "dist/codex-mp-$ver.zip"
-          Write-Host "分发包: $($z.Name)  $([math]::Round($z.Length/1MB,1)) MB"
-          "zip=dist/codex-mp-$ver.zip" >> $env:GITHUB_OUTPUT
-          "ver=$ver" >> $env:GITHUB_OUTPUT
+                           -DestinationPath "dist/codex-mp-$kernelVer.zip" -Force
+          $z = Get-Item "dist/codex-mp-$kernelVer.zip"
+          Write-Host "产物: $($z.Name)  $([math]::Round($z.Length/1MB,1)) MB"
+          "zip=dist/codex-mp-$kernelVer.zip" >> $env:GITHUB_OUTPUT
+          "ver=$kernelVer" >> $env:GITHUB_OUTPUT
+          "reltag=$relTag" >> $env:GITHUB_OUTPUT
+          "relname=$relName" >> $env:GITHUB_OUTPUT
+          "isdev=$($manual.IsPresent -or [string]::IsNullOrWhiteSpace($feVer))" >> $env:GITHUB_OUTPUT
           "sha=$((Get-FileHash 'out/codex.exe' -Algorithm SHA256).Hash.ToLower())" >> $env:GITHUB_OUTPUT
         id: pack
 
@@ -388,24 +411,34 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $tag     = "${{ needs.resolve.outputs.tag }}"
-          $ver     = "${{ steps.pack.outputs.ver }}"
-          $tagName = "kernel-$ver"
+          $relTag  = "${{ steps.pack.outputs.reltag }}"
+          $relName = "${{ steps.pack.outputs.relname }}"
+          $isDev   = "${{ steps.pack.outputs.isdev }}"
           $zip     = "${{ steps.pack.outputs.zip }}"
           $sha     = "${{ steps.pack.outputs.sha }}"
           $be      = "${{ needs.resolve.outputs.be_ver }}"
           $fe      = "${{ needs.resolve.outputs.fe_ver }}"
+          $kTag    = "${{ needs.resolve.outputs.tag }}"
 
-          # 没有就建，有就补传（重跑不会报 already exists）
-          $exists = gh release view $tagName --repo $env:GITHUB_REPOSITORY 2>$null
-          if (-not $exists) {
-            gh release create $tagName `
-              --repo $env:GITHUB_REPOSITORY `
-              --title "Codex 多提供商内核 $be" `
-              --notes "codex-cli $be 源码编出的 codex.exe，带多 provider 补丁：同一会话内可在不同接入商之间切换模型。`n`n前端版本：$fe`n上游 tag：$tag`n`n用法：解压后把 codex.exe 覆盖到 `<离线版>\`_internal\app\resources\codex.exe`。`n`nSHA256：$sha"
+          $usage = '用法：解压后把 codex.exe 覆盖到 <离线版>\_internal\app\resources\codex.exe'
+          $notes = if ($isDev -eq "True") {
+            "手动触发的内核开发版，**不是正式版**。`n`n内核：codex-cli $be`n上游 tag：$kTag`n`n$usage`n`nSHA256：$sha"
+          } else {
+            "对应官方桌面版 **$fe**。`n`n内核：codex-cli $be`n上游 tag：$kTag`n`n这一版的内核带多 provider 补丁：同一个会话里可以在不同接入商之间切换模型。`n`n$usage`n`nSHA256：$sha"
           }
-          gh release upload $tagName $zip --repo $env:GITHUB_REPOSITORY --clobber
-          Write-Host "已发布：$tagName / $zip"
+
+          # 同一 tag 重编就覆盖，不保留历史内核——版本号本身就是唯一标识
+          $exists = gh release view $relTag --repo $env:GITHUB_REPOSITORY 2>$null
+          if (-not $exists) {
+            gh release create $relTag `
+              --repo $env:GITHUB_REPOSITORY `
+              --title $relName `
+              --notes $notes
+          } else {
+            gh release edit $relTag --repo $env:GITHUB_REPOSITORY --title $relName --notes $notes
+          }
+          gh release upload $relTag $zip --repo $env:GITHUB_REPOSITORY --clobber
+          Write-Host "已发布：$relTag / $zip"
 
       - name: 上传产物（临时保留，便于排查）
         if: ${{ !inputs.dry_run }}

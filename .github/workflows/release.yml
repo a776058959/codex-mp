@@ -474,9 +474,45 @@ jobs:
           Write-Host '=== 换内核 ==='
           $kDst = Join-Path $root '_internal/app/resources/codex.exe'
           if (-not (Test-Path $kDst)) { throw "包内没有 codex.exe 可替换：$kDst" }
-          Write-Host "  原: $((Get-FileHash $kDst -Algorithm SHA256).Hash.ToLower())"
+
+          # 上游对 codex.exe 只做一件事：跑 --version 拿版本号，再去 GitHub 下载
+          # 对应 tag 的 models.json 生成 models-api.json。它不改这个文件的任何字节。
+          #
+          # 所以我们替换它是安全的，但有个前提：换进去的版本要和上游那个一致。
+          # 不一致的话，包里的 models-api.json 就对应不上了（上游已经按它自己的
+          # 版本号生成好了），界面上的模型能力描述可能对不上实际行为。
+          $ourVer = "${{ needs.resolve.outputs.be_ver }}"
+          $theirVer = ''
+          try {
+            $raw = & $kDst --version 2>&1
+            if ($raw -match '(\d+\.\d+\.\d+(?:-[a-zA-Z]+(?:\.\d+)*)?)') { $theirVer = $Matches[1] }
+          } catch {
+            Write-Host "  上游内核跑不起来（可能已被替换过），跳过版本比对"
+          }
+
+          Write-Host "  上游内核版本: $(if ($theirVer) { $theirVer } else { '(读不到)' })"
+          Write-Host "  本次替换版本: $ourVer"
+          Write-Host "  原 sha256: $((Get-FileHash $kDst -Algorithm SHA256).Hash.ToLower())"
+
+          if ($theirVer -and $theirVer -ne $ourVer) {
+            Write-Host "::error::内核版本与上游离线包不一致"
+            Write-Host "  上游包里的内核是 $theirVer，我们编的是 $ourVer。"
+            Write-Host "  上游会用它的内核版本号生成 models-api.json；换成别的版本后，"
+            Write-Host "  包里的模型清单可能与新内核的行为对不上。"
+            Write-Host "  处理：确认 openai/codex 在 $theirVer 这个版本有没有对应 tag，"
+            Write-Host "        有的话改用该 tag 重编；没有就等上游用新版前端重打包。"
+            throw "内核版本不一致：上游 $theirVer / 我们 $ourVer"
+          }
+
           Copy-Item $kernel $kDst -Force
-          Write-Host "  新: $((Get-FileHash $kDst -Algorithm SHA256).Hash.ToLower())"
+          Write-Host "  新 sha256: $((Get-FileHash $kDst -Algorithm SHA256).Hash.ToLower())"
+
+          # 换完再确认一次：真正能跑起来的版本必须是我们编的那个
+          $after = & $kDst --version 2>&1
+          Write-Host "  替换后自报版本: $after"
+          if ($after -notmatch [regex]::Escape($ourVer)) {
+            throw "替换后内核自报版本与预期不符：$after（预期含 $ourVer）"
+          }
 
           Write-Host '=== 放启动器 ==='
           Copy-Item $launcher (Join-Path $root 'CodexLauncher.exe') -Force

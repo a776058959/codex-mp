@@ -1,6 +1,6 @@
 --- a/codex-rs/app-server/src/request_processors/catalog_processor.rs
 +++ b/codex-rs/app-server/src/request_processors/catalog_processor.rs
-@@ -8,6 +8,37 @@
+@@ -8,6 +8,36 @@
  use codex_utils_path_uri::PathUri;
  use futures::StreamExt;
  
@@ -34,11 +34,10 @@
 +    current
 +}
 +
-+
  #[derive(Clone)]
  pub(crate) struct CatalogRequestProcessor {
      pub(super) outgoing: Arc<OutgoingMessageSender>,
-@@ -184,6 +215,87 @@
+@@ -184,6 +214,72 @@
              .current()
              .await
              .map_err(|err| config_load_error(&err))?;
@@ -93,21 +92,6 @@
 +                        // clean, unprefixed slug whenever one is available.
 +                        let normalized = normalize_model_slug(&model.id).to_string();
 +                        if seen.insert(normalized.clone()) {
-+                            // [MULTI-PROVIDER] A shared model_catalog_json carries entries for
-+                            // every provider, so the loop's own provider is not authoritative:
-+                            // an "apigoto/gpt-6.2-sol" entry fed in while iterating the default
-+                            // provider still belongs to apigoto. Let the tag win when it names a
-+                            // configured provider, and fall back to the loop provider otherwise.
-+                            let route_owner = normalized
-+                                .split_once('/')
-+                                .filter(|(prefix, _)| {
-+                                    self.config.model_providers.contains_key(*prefix)
-+                                })
-+                                .map(|(prefix, _)| prefix.to_string())
-+                                .unwrap_or_else(|| provider_id.clone());
-+                            if let Ok(mut routes) = self.provider_routes.lock() {
-+                                routes.entry(normalized).or_insert(route_owner);
-+                            }
 +                            collected.push(model);
 +                        }
 +                    }

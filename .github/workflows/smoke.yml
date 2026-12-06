@@ -1,0 +1,189 @@
+name: smoke
+
+# 正式版发布后自动跑冒烟测试，验证产物真的能用。
+#
+# 为什么单独一个工作流、不放进 release.yml：
+#   1. 正式版那条线已经 74 分钟编译 + 组装，不该再加不确定性
+#   2. 测试挂了不应该阻止已编好的包发布
+#   3. 可以单独手动重跑某个版本，不用重新编译
+#
+# 触发：release 工作流成功结束后自动跑；也可手动指定 tag。
+# 通过：把 versions.json 里该版本的 status 从 untested 改成 verified，并记下测试时间。
+# 失败：只留记录，不改 status。
+
+on:
+  workflow_run:
+    workflows: ["release"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要测的 Release tag（留空则取最新正式版）'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  smoke:
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 决定测哪个版本
+        id: pick
+        shell: pwsh
+        run: |
+          $inputTag = "${{ inputs.tag }}"
+          if (-not [string]::IsNullOrWhiteSpace($inputTag)) {
+            Write-Host "手动指定: $inputTag"
+            "tag=$inputTag" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+
+          # workflow_run 触发：取最新的正式版（v 开头、非草稿）。
+          # release 工作流发完包就是最后一步，所以最新的正式版就是它刚发的那个。
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; "User-Agent" = "smoke" }
+          try {
+            $rels = Invoke-RestMethod -Uri "https://api.github.com/repos/$env:REPO/releases?per_page=10" -Headers $headers
+            $rel = $rels | Where-Object { $_.tag_name -like 'v*' -and -not $_.draft } | Select-Object -First 1
+            if ($rel) {
+              Write-Host "最新正式版: $($rel.tag_name)  发布 $($rel.published_at)"
+              "tag=$($rel.tag_name)" >> $env:GITHUB_OUTPUT
+            } else {
+              Write-Host "没有找到正式版 release"
+              "tag=" >> $env:GITHUB_OUTPUT
+            }
+          } catch {
+            Write-Host "查询失败: $_"
+            "tag=" >> $env:GITHUB_OUTPUT
+          }
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+
+      - name: 上游 release 是否成功
+        id: gate
+        shell: pwsh
+        run: |
+          # workflow_run 触发时，上游失败就不测（编译都没成，没什么可测）
+          $concl = "${{ github.event.workflow_run.conclusion }}"
+          $tag = "${{ steps.pick.outputs.tag }}"
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            Write-Host "没有可测的 tag，跳过"
+            "go=false" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          if ($concl -and $concl -ne "success") {
+            Write-Host "上游 release 结果是 $concl，跳过测试"
+            "go=false" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+          Write-Host "准备测 $tag"
+          "go=true" >> $env:GITHUB_OUTPUT
+
+      - name: 下载产物
+        if: steps.gate.outputs.go == 'true'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.pick.outputs.tag }}"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Write-Host "下载 $tag 的附件"
+          gh release download $tag --pattern '*.zip' --dir dist
+          $zip = Get-ChildItem dist -Filter *.zip | Select-Object -First 1
+          if (-not $zip) { throw "没下载到 zip" }
+          Write-Host ("下载完成: {0}  {1:N1} MB" -f $zip.Name, ($zip.Length / 1MB))
+          "zip=$($zip.FullName)" >> $env:GITHUB_OUTPUT
+        id: dl
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 解压
+        if: steps.gate.outputs.go == 'true'
+        shell: pwsh
+        run: |
+          # 产物里含 700MB+ 内容，Expand-Archive 对大包偏慢，用 .NET 直接解
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zipPath = "${{ steps.dl.outputs.zip }}"
+          $out = Join-Path $PWD "app"
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $out)
+          Write-Host "解压到 $out"
+          Get-ChildItem $out | Select-Object -First 10 | ForEach-Object { Write-Host "  $($_.Name)" }
+
+      - name: 找内核
+        if: steps.gate.outputs.go == 'true'
+        id: find
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path app -Recurse -Filter 'codex.exe' |
+                   Where-Object { $_.FullName -like '*resources*' } |
+                   Select-Object -First 1
+          if (-not $exe) { throw "解压后找不到 codex.exe" }
+          Write-Host "内核: $($exe.FullName)"
+          Write-Host ("大小: {0:N0} 字节" -f $exe.Length)
+          "exe=$($exe.FullName)" >> $env:GITHUB_OUTPUT
+
+      - name: 冒烟测试
+        if: steps.gate.outputs.go == 'true'
+        id: smoke
+        shell: pwsh
+        run: |
+          # 期望版本从 tag 推：产物文件名里带桌面版版本号，内核版本要从 versions.json 查
+          $tag = "${{ steps.pick.outputs.tag }}"
+          $expected = $null
+          try {
+            $v = Get-Content versions.json -Raw | ConvertFrom-Json
+            $entry = $v.versions | Where-Object { $_.offlineVersion -eq ($tag -replace '^v','') } | Select-Object -First 1
+            if ($entry) {
+              $expected = ($entry.kernelVersion -replace '^codex-cli\s+','')
+              Write-Host "台账里的内核版本: $expected"
+            }
+          } catch { }
+
+          $args = @("scripts/smoke-test.js", "${{ steps.find.outputs.exe }}")
+          if ($expected) { $args += @('--expect-version', $expected) }
+
+          Write-Host "运行: node $($args -join ' ')"
+          node @args
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::冒烟测试未通过，不标记为 verified"
+            exit 1
+          }
+          Write-Host "冒烟测试通过"
+
+      - name: 标记为已验证
+        if: steps.gate.outputs.go == 'true' && steps.smoke.outcome == 'success'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.pick.outputs.tag }}"
+          $ver = $tag -replace '^v',''
+          $today = (Get-Date).ToString('yyyy-MM-dd')
+
+          $v = Get-Content versions.json -Raw | ConvertFrom-Json
+          $hit = $false
+          foreach ($e in $v.versions) {
+            if ($e.offlineVersion -eq $ver) {
+              $e.status = 'verified'
+              $e.verifiedAt = $today
+              $hit = $true
+              Write-Host "标记 $ver 为 verified"
+            }
+          }
+          if (-not $hit) {
+            Write-Host "versions.json 里没有 $ver，不写"
+            exit 0
+          }
+
+          $v | ConvertTo-Json -Depth 10 | Set-Content versions.json -Encoding UTF8
+
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add versions.json
+          git commit -m "test: $ver 冒烟测试通过，标记 verified"
+          git push

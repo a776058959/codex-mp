@@ -271,6 +271,13 @@ impl Session {
         let Some((turn_context, task_done, current)) = target else {
             return TurnSettingsUpdateOutcome::TargetUnavailable;
         };
+        if update.service_tier.is_some()
+            && let Some(reason) = crate::agent::host::service_tier_override_rejection(self)
+        {
+            return TurnSettingsUpdateOutcome::Rejected {
+                reason: reason.into(),
+            };
+        }
         if update
             .model
             .as_ref()
@@ -290,17 +297,15 @@ impl Session {
             approvals_reviewer,
             environments: environment_requests,
             model,
-            model_provider,
             effort,
             summary,
             service_tier,
         } = update;
 
         // [MULTI-PROVIDER] Work out which provider serves the requested model. The desktop
-        // picker only sends the catalog slug, so the "<provider>/<model>" tag is usually the
-        // only signal available; an explicit model_provider still wins when it is present.
-        let owning_provider = model_provider.clone().or_else(|| {
-            let slug = model.as_deref()?;
+        // picker only sends the catalog slug, so the "<provider>/<model>" tag is the only
+        // signal available; upstream's TurnSettingsUpdate carries no provider field.
+        let owning_provider = model.as_deref().and_then(|slug| {
             let (prefix, _) = slug.split_once('/')?;
             turn_context
                 .config
@@ -321,23 +326,15 @@ impl Session {
         // * `ModelClient::retarget_from_slug` splits on '/' to decide which provider the
         //   request goes to. With the tag already removed it returned None, which removed
         //   the per-request retarget and left the turn pointing at whatever provider the
-        //   session was created with — so the first message after switching vendors went
-        //   to the old endpoint.
+        //   session was created with.
         //
         // Stripping now happens in exactly one place: `build_responses_request`, which
-        // calls `retarget_from_slug` and puts the returned bare id in the payload. That
-        // keeps "which provider" and "which model id on the wire" atomic, and leaves the
-        // catalog lookup with the tagged slug it expects.
+        // calls `retarget_from_slug` and puts the returned bare id in the payload.
 
         // [MULTI-PROVIDER] Point the model client at the provider that serves the requested
-        // model. The merged catalog can offer models from several vendors, so a turn that picks
-        // one of those has to be routed there explicitly.
-        //
-        // Note: this used to clear the override to None when the picked provider matched the
-        // config default. That made `active_provider()` fall back to the provider the session
-        // was *created* with, which is stale after a fork or a model switch — picking
-        // `apigoto/gpt-6.2-sol` in a session born on `opencode-go` still sent the request to
-        // opencode. Always set the resolved provider explicitly instead.
+        // model. Always set it explicitly: clearing to None makes `active_provider()` fall
+        // back to the provider the session was *created* with, which is stale after a fork
+        // or a model switch.
         if let Some(provider_id) = owning_provider {
             let override_provider = turn_context
                 .config
@@ -493,7 +490,7 @@ impl Session {
                 environments,
             ),
         };
-        current
+        let settings = current
             .apply_update(
                 update,
                 &constraints,
@@ -502,7 +499,23 @@ impl Session {
                 &self.features,
             )
             .await
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        // Changes to the selected model or reviewer must also satisfy the
+        // policy that continues to apply to this turn's MCP actions.
+        if update.approvals_reviewer.is_some() || update.model.is_some() {
+            let requirements = turn_context.config.config_layer_stack.requirements();
+            requirements
+                .approvals_reviewer
+                .can_set(&settings.approvals_reviewer())
+                .and_then(|()| {
+                    settings.selected().validate(&StepSettingsConstraints {
+                        requirements,
+                        ..constraints
+                    })
+                })
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(settings)
     }
 
     /// Rechecks ordinary managed authorization after asynchronous resolution.

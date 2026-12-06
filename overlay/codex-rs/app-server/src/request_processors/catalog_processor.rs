@@ -38,6 +38,7 @@ fn normalize_model_slug(slug: &str) -> &str {
     current
 }
 
+
 #[derive(Clone)]
 pub(crate) struct CatalogRequestProcessor {
     pub(super) outgoing: Arc<OutgoingMessageSender>,
@@ -46,7 +47,6 @@ pub(crate) struct CatalogRequestProcessor {
     pub(super) config: Arc<Config>,
     pub(super) config_manager: ConfigManager,
     model_catalog: Arc<ModelCatalog>,
-    provider_routes: super::ProviderRouteMap,
 }
 
 const SKILLS_LIST_CWD_CONCURRENCY: usize = 5;
@@ -159,7 +159,6 @@ impl CatalogRequestProcessor {
         config: Arc<Config>,
         config_manager: ConfigManager,
         model_catalog: Arc<ModelCatalog>,
-        provider_routes: super::ProviderRouteMap,
     ) -> Self {
         Self {
             outgoing,
@@ -168,7 +167,6 @@ impl CatalogRequestProcessor {
             config,
             config_manager,
             model_catalog,
-            provider_routes,
         }
     }
 

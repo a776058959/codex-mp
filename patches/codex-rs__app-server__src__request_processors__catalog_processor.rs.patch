@@ -1,0 +1,128 @@
+--- a/codex-rs/app-server/src/request_processors/catalog_processor.rs
++++ b/codex-rs/app-server/src/request_processors/catalog_processor.rs
+@@ -8,6 +8,37 @@
+ use codex_utils_path_uri::PathUri;
+ use futures::StreamExt;
+ 
++/// [MULTI-PROVIDER] Strip provider/region namespace prefixes from a model slug so the same
++/// logical model coming from several catalogs collapses to one entry.
++///
++/// Only strips a leading segment when BOTH hold: the segment looks like a namespace (starts
++/// with a lowercase letter, contains only lowercase letters, digits or dashes), and what
++/// remains after the dot still starts with a letter. That second condition protects real model
++/// names that merely contain a dot, such as "deepseek-v4.1-flash".
++fn normalize_model_slug(slug: &str) -> &str {
++    let mut current = slug;
++    loop {
++        let Some(dot) = current.find('.') else { break };
++        let (head, rest_with_dot) = current.split_at(dot);
++        let rest = &rest_with_dot[1..];
++        if head.is_empty() || rest.is_empty() {
++            break;
++        }
++        let head_ok = head.starts_with(|c: char| c.is_ascii_lowercase())
++            && head
++                .chars()
++                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
++        let rest_ok = rest.starts_with(|c: char| c.is_ascii_alphabetic());
++        if head_ok && rest_ok {
++            current = rest;
++        } else {
++            break;
++        }
++    }
++    current
++}
++
++
+ #[derive(Clone)]
+ pub(crate) struct CatalogRequestProcessor {
+     pub(super) outgoing: Arc<OutgoingMessageSender>,
+@@ -184,6 +215,87 @@
+             .current()
+             .await
+             .map_err(|err| config_load_error(&err))?;
++
++        // [MULTI-PROVIDER] Merge the catalogs of every configured provider so the picker can
++        // offer models from several vendors at once. A caller that asked for one provider keeps
++        // the single-provider behaviour below.
++        if params.model_provider.is_none() && active_config.model_providers.len() > 1 {
++            let mut provider_ids: Vec<String> = active_config.model_providers.keys().cloned().collect();
++            provider_ids.sort();
++            // Put the active provider first so its (unprefixed, canonical) names win the dedup.
++            if let Some(pos) = provider_ids
++                .iter()
++                .position(|id| id == &active_config.model_provider_id)
++            {
++                let current = provider_ids.remove(pos);
++                provider_ids.insert(0, current);
++            }
++            let include_hidden = params.include_hidden;
++            let mut collected: Vec<codex_app_server_protocol::Model> = Vec::new();
++            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
++            for provider_id in provider_ids {
++                let provider_config = match config_for_provider(&active_config, &provider_id) {
++                    Ok(config) => config,
++                    Err(_) => continue,
++                };
++                let manager = self.thread_manager.temporary_models_manager_for_config(
++                    &provider_config,
++                    &codex_models_manager::manager::ModelCatalogSettings::default(),
++                );
++                let sub_params = ModelListParams {
++                    limit: None,
++                    cursor: None,
++                    include_hidden,
++                    model_provider: Some(provider_id.clone()),
++                };
++                if let Ok(response) = self.list_models(sub_params, provider_config, manager).await {
++                    for model in response.data {
++                        // The built-in OpenAI catalog leaks into every provider catalog (as both
++                        // "openai.gpt-x" and a bare "gpt-x"), and those models need official
++                        // network access a third-party-only deployment cannot reach. Drop them by
++                        // name so the picker only shows models the configured providers serve.
++                        if active_config.model_provider_id != "openai"
++                            && normalize_model_slug(&model.id).starts_with("gpt-")
++                        {
++                            continue;
++                        }
++                        // Dedup on the normalized slug: catalogs from different providers (and
++                        // different regions of the same provider) expose the same model under
++                        // namespaced id variants such as "openai.gpt-6.2-sol" and
++                        // "us.openai.gpt-6.2-sol". Keeping the first occurrence preserves the
++                        // clean, unprefixed slug whenever one is available.
++                        let normalized = normalize_model_slug(&model.id).to_string();
++                        if seen.insert(normalized.clone()) {
++                            // [MULTI-PROVIDER] A shared model_catalog_json carries entries for
++                            // every provider, so the loop's own provider is not authoritative:
++                            // an "apigoto/gpt-6.2-sol" entry fed in while iterating the default
++                            // provider still belongs to apigoto. Let the tag win when it names a
++                            // configured provider, and fall back to the loop provider otherwise.
++                            let route_owner = normalized
++                                .split_once('/')
++                                .filter(|(prefix, _)| {
++                                    self.config.model_providers.contains_key(*prefix)
++                                })
++                                .map(|(prefix, _)| prefix.to_string())
++                                .unwrap_or_else(|| provider_id.clone());
++                            if let Ok(mut routes) = self.provider_routes.lock() {
++                                routes.entry(normalized).or_insert(route_owner);
++                            }
++                            collected.push(model);
++                        }
++                    }
++                }
++            }
++            if !collected.is_empty() {
++                return Ok(Some(
++                    ModelListResponse {
++                        data: collected,
++                        next_cursor: None,
++                    }
++                    .into(),
++                ));
++            }
++        }
+         let (config, models_manager) = match params.model_provider.as_deref() {
+             None => (active_config, active_models_manager),
+             Some(provider_id) => {

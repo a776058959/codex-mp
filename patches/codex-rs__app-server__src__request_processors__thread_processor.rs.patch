@@ -1,0 +1,21 @@
+--- a/codex-rs/app-server/src/request_processors/thread_processor.rs
++++ b/codex-rs/app-server/src/request_processors/thread_processor.rs
+@@ -1386,6 +1386,18 @@
+             .transpose()?;
+         let environment_requests =
+             resolve_turn_environment_requests(self.thread_manager.as_ref(), environments)?;
++        // [MULTI-PROVIDER] The desktop picker hands back the catalog slug but no provider, so a
++        // thread started on an "apigoto/..." entry would otherwise be pinned to the default
++        // provider for its whole life. Recover ownership from the slug tag; an explicit
++        // request.model_provider still takes precedence when it is supplied.
++        let model_provider = model_provider.or_else(|| {
++            let slug = model.as_deref()?;
++            let (prefix, _) = slug.split_once('/')?;
++            self.config
++                .model_providers
++                .contains_key(prefix)
++                .then(|| prefix.to_string())
++        });
+         let mut typesafe_overrides = self.build_thread_config_overrides(
+             model,
+             model_provider,

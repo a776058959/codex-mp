@@ -1,0 +1,58 @@
+--- a/codex-rs/core/src/session/step_activation.rs
++++ b/codex-rs/core/src/session/step_activation.rs
+@@ -301,6 +301,55 @@
+             summary,
+             service_tier,
+         } = update;
++
++        // [MULTI-PROVIDER] Work out which provider serves the requested model. The desktop
++        // picker only sends the catalog slug, so the "<provider>/<model>" tag is the only
++        // signal available; upstream's TurnSettingsUpdate carries no provider field.
++        let owning_provider = model.as_deref().and_then(|slug| {
++            let (prefix, _) = slug.split_once('/')?;
++            turn_context
++                .config
++                .model_providers
++                .contains_key(prefix)
++                .then(|| prefix.to_string())
++        });
++
++        // [MULTI-PROVIDER] Keep the full "<provider>/<model>" slug here.
++        //
++        // This used to strip the ownership tag, on the assumption that every downstream
++        // consumer wanted the bare id. That broke two things:
++        //
++        // * `models_manager::get_model_info` matches catalog slugs exactly (or by the
++        //   candidate being a prefix of the requested model), so a bare id stopped
++        //   resolving and the turn silently fell back to a synthetic model with no
++        //   context window and no reasoning levels.
++        // * `ModelClient::retarget_from_slug` splits on '/' to decide which provider the
++        //   request goes to. With the tag already removed it returned None, which removed
++        //   the per-request retarget and left the turn pointing at whatever provider the
++        //   session was created with.
++        //
++        // Stripping now happens in exactly one place: `build_responses_request`, which
++        // calls `retarget_from_slug` and puts the returned bare id in the payload.
++
++        // [MULTI-PROVIDER] Point the model client at the provider that serves the requested
++        // model. Always set it explicitly: clearing to None makes `active_provider()` fall
++        // back to the provider the session was *created* with, which is stale after a fork
++        // or a model switch.
++        if let Some(provider_id) = owning_provider {
++            let override_provider = turn_context
++                .config
++                .model_providers
++                .get(&provider_id)
++                .cloned()
++                .map(|info| {
++                    let provider_auth = codex_model_provider::ProviderAuthContext {
++                        credentials: Arc::clone(&self.services.auth_manager),
++                        runtime_auth: None,
++                    };
++                    provider_auth.model_provider(info)
++                });
++            self.services.model_client.set_provider_override(override_provider);
++        }
+         let environments = environment_requests.map(|requests| {
+             requests
+                 .into_iter()

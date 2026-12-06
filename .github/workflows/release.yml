@@ -344,27 +344,51 @@ jobs:
           if (-not (Test-Path "src/codex-rs")) { throw "克隆后没有 codex-rs 目录" }
           Write-Host "克隆完成"
 
-      - name: 应用 overlay 并检查冲突
+      - name: 应用补丁
         shell: pwsh
         run: |
-          $overlay = Resolve-Path overlay
-          $conflict = @()
-          $count = 0
-          Get-ChildItem overlay -Recurse -Filter *.rs | ForEach-Object {
-            $rel = $_.FullName.Substring($overlay.Path.Length).TrimStart('\','/')
-            $target = Join-Path "src" $rel
-            if (-not (Test-Path (Split-Path -Parent $target))) {
-              $conflict += "目标目录不存在（上游可能重构了）: $rel"
+          # 只应用我们自己的改动片段，不整文件覆盖。
+          #
+          # 早先是把 overlay/*.rs 整份拷到上游代码上。代价是上游一改这些文件，
+          # 旧版本就把新版本整个盖回去——0.171→0.174 那次就是因为旧的
+          # protocol.rs 复活了上游已删除的 CodexErrorInfo 变体，报 E0599。
+          #
+          # 现在每个 patch 只含我们真正加的那几行（共 11 段、277 行）。
+          # 上游改了别处不受影响；改了同一段则 apply 失败，这里会直接停下来，
+          # 提示需要重新对上游打补丁，而不是悄悄退化成旧版覆盖。
+          $patchDir = Resolve-Path patches
+          $files = Get-ChildItem $patchDir -Filter *.patch | Sort-Object Name
+          if ($files.Count -eq 0) {
+            Write-Host "::error::patches 目录里没有 .patch 文件"
+            exit 1
+          }
+
+          $fail = @()
+          foreach ($p in $files) {
+            # 先 dry-run，确认能干净应用（--check 不写盘）
+            $check = git apply --check -p1 --directory=src $p.FullName 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              $fail += "$($p.Name): $($check -join ' ')"
+              continue
             }
-            Copy-Item $_.FullName $target -Force
-            $count++
-            Write-Host "  覆盖 $rel"
+            git apply -p1 --directory=src $p.FullName 2>&1 | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+              $fail += "$($p.Name): apply 失败"
+              continue
+            }
+            $hunks = (Select-String -Path $p.FullName -Pattern '^@@').Count
+            Write-Host "  应用 $($p.Name)  ($hunks 段)"
           }
-          if ($conflict.Count -gt 0) {
-            $conflict | ForEach-Object { Write-Host "::error::$_" }
-            throw "overlay 与上游结构不匹配，停止编译"
+
+          if ($fail.Count -gt 0) {
+            $fail | ForEach-Object { Write-Host "::error::补丁应用失败 $_" }
+            Write-Host ""
+            Write-Host "上游改动了补丁涉及的同一段代码，需要重新对上游打补丁。"
+            Write-Host "本地做法：把上游对应文件放到 _up174/，改好后用 git diff 重新生成 patches/"
+            throw "补丁应用失败，停止编译"
           }
-          Write-Host "overlay 覆盖完成（$count 个文件）"
+
+          Write-Host "补丁全部应用完成（$($files.Count) 个）"
 
       - name: 编译 codex-cli
         shell: pwsh

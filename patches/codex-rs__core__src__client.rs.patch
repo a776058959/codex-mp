@@ -1,0 +1,105 @@
+--- a/codex-rs/core/src/client.rs
++++ b/codex-rs/core/src/client.rs
+@@ -376,6 +376,19 @@
+     // Resolved once when the session is created, like other session feature flags.
+     api_key_cyber_access_programs: cyber_access_program::ApiKeyCyberAccessPrograms,
+     required_cyber_access_programs: Option<Arc<cyber_access_program::RequiredCyberAccessPrograms>>,
++
++    /// [MULTI-PROVIDER] Optional per-turn override for the active provider.
++    ///
++    /// model/list merges the catalogs of every configured provider so the picker can offer
++    /// models from several vendors at once. The session still owns one default provider, so when
++    /// a turn picks a model that another provider serves, the caller sets this override and all
++    /// requests for that turn go to the right base_url and credentials. It is cleared back to
++    /// None whenever the turn uses a model the default provider serves.
++    provider_override: Arc<std::sync::RwLock<Option<SharedModelProvider>>>,
++    /// [MULTI-PROVIDER] Every configured provider, keyed by its config id. Populated once at
++    /// session creation so a request can retarget itself from the "<provider>/<model>" slug
++    /// without the caller having to resolve the provider for every turn.
++    provider_registry: Arc<std::sync::RwLock<HashMap<String, SharedModelProvider>>>,
+ }
+ 
+ /// A turn-scoped streaming session created from a [`ModelClient`].
+@@ -644,6 +657,59 @@
+ }
+ 
+ impl ModelClient {
++    /// [MULTI-PROVIDER] Point this client at another provider for the current turn.
++    ///
++    /// Pass None to fall back to the session default. The override lives behind an Arc, so
++    /// clones of this client observe the same value.
++    pub fn set_provider_override(&self, provider: Option<SharedModelProvider>) {
++        *self
++            .provider_override
++            .write()
++            .unwrap_or_else(|poisoned| poisoned.into_inner()) = provider;
++    }
++
++    /// [MULTI-PROVIDER] Register every configured provider so a request can retarget itself
++    /// from the "<provider>/<model>" slug. Called once when the session is created; without
++    /// this the client can only ever talk to the provider it was built with.
++    pub fn register_providers(&self, providers: HashMap<String, SharedModelProvider>) {
++        if let Ok(mut registry) = self.provider_registry.write() {
++            *registry = providers;
++        }
++    }
++
++    /// [MULTI-PROVIDER] Split "<provider>/<model>" and point the client at that provider.
++    /// Returns the bare model id to put in the payload, or None when the slug carries no
++    /// ownership tag this client recognises.
++    fn retarget_from_slug(&self, slug: &str) -> Option<String> {
++        let (prefix, bare) = slug.split_once('/')?;
++        if bare.is_empty() {
++            return None;
++        }
++        let resolved = self
++            .provider_registry
++            .read()
++            .ok()
++            .and_then(|registry| registry.get(prefix).cloned())?;
++        // Always retarget from the slug. An earlier "only when unset" guard pinned the first
++        // provider a session ever used, so switching to a model from another vendor kept
++        // talking to the old one. The slug prefix is the user's actual pick, so honour it on
++        // every request; setting the same provider again is a no-op.
++        self.set_provider_override(Some(resolved));
++        Some(bare.to_string())
++    }
++
++    /// [MULTI-PROVIDER] The provider this client should talk to right now.
++    fn active_provider(&self) -> SharedModelProvider {
++        if let Some(provider) = self
++            .provider_override
++            .read()
++            .unwrap_or_else(|poisoned| poisoned.into_inner())
++            .as_ref()
++        {
++            return Arc::clone(provider);
++        }
++        Arc::clone(&self.state.provider)
++    }
+     #[allow(clippy::too_many_arguments)]
+     /// Creates a new session-scoped `ModelClient`.
+     ///
+@@ -727,6 +793,10 @@
+             api_key_cyber_access_programs:
+                 cyber_access_program::ApiKeyCyberAccessPrograms::UnsupportedProvider,
+             required_cyber_access_programs: None,
++            // [MULTI-PROVIDER] Session starts on its default provider with an empty registry;
++            // session creation fills the registry and each turn may set the override.
++            provider_override: Arc::new(std::sync::RwLock::new(None)),
++            provider_registry: Arc::new(std::sync::RwLock::new(HashMap::new())),
+         }
+     }
+ 
+@@ -1383,6 +1453,11 @@
+             }
+         }
+         let client_metadata = responses_metadata.client_metadata(include_internal);
++        // [MULTI-PROVIDER] Retarget the client from the slug tag before the payload is built,
++        // and send the bare model id: vendors reject a "<provider>/" prefix.
++        let effective_model = self
++            .retarget_from_slug(&model_info.slug)
++            .unwrap_or_else(|| model_info.slug.clone());
+         let request = ResponsesApiRequest {
+             model: model_info.slug.clone(),
+             input,

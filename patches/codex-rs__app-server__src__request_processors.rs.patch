@@ -1,0 +1,17 @@
+--- a/codex-rs/app-server/src/request_processors.rs
++++ b/codex-rs/app-server/src/request_processors.rs
+@@ -532,6 +532,14 @@
+ pub(crate) mod account_processor;
+ mod apps_processor;
+ mod bedrock_auth;
++/// [MULTI-PROVIDER] Normalized model slug -> the provider id that serves it.
++///
++/// model/list merges catalogs from every configured provider, so a model the user picks may
++/// belong to a provider other than the session default. The catalog side fills this map while
++/// merging; the turn side reads it to tell core which provider a turn should use.
++pub(crate) type ProviderRouteMap =
++    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>;
++
+ mod catalog_processor;
+ mod command_exec_processor;
+ pub(crate) mod config_processor;

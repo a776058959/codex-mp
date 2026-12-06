@@ -1,0 +1,29 @@
+--- a/codex-rs/core/src/session/session.rs
++++ b/codex-rs/core/src/session/session.rs
+@@ -1963,6 +1963,26 @@
+                 crate::cyber_access_program::ApiKeyCyberAccessPrograms::from_config(&config),
+                 required_cyber_access_programs,
+             );
++            // [MULTI-PROVIDER] Hand the client every configured provider so a request can
++            // retarget itself from the "<provider>/<model>" slug instead of being stuck on
++            // the provider this session was built with.
++            {
++                let auth_for_registry = codex_model_provider::ProviderAuthContext {
++                    credentials: Arc::clone(&auth_manager),
++                    runtime_auth: None,
++                };
++                let registry: std::collections::HashMap<_, _> = config
++                    .model_providers
++                    .iter()
++                    .map(|(provider_id, info)| {
++                        (
++                            provider_id.clone(),
++                            auth_for_registry.model_provider(info.clone()),
++                        )
++                    })
++                    .collect();
++                model_client.register_providers(registry);
++            }
+             // Once tracing starts, startup cleanup must own the session before the next await.
+             let rollout_thread_trace = if matches!(
+                 session_configuration.session_source,

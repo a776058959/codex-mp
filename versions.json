@@ -23,6 +23,18 @@
       "verifiedAt": "2026-11-29",
       "status": "verified",
       "note": "多 provider 热切换首次打通。三个 apigoto 模型（sol/astra/terra）与两个 opencode 模型可同会话互切，无需重启。实测 apigoto 对带前缀名返回 404、裸名返回 200，证明剥前缀生效。"
+    },
+    {
+      "offlineVersion": "26.1201.5006.0",
+      "msixEtag": "\"0x8DF52945B949185\"",
+      "codexTag": "rust-v0.174.0-alpha.17",
+      "kernelVersion": "codex-cli 0.174.0-alpha.17",
+      "kernelSha256": "4a8f3a048597ab0dec90acd4",
+      "kernelBytes": 374077952,
+      "buildSource": "github-actions",
+      "verifiedAt": "2026-12-06",
+      "status": "untested",
+      "note": "CI 首次完整跑通（run #5）：编译 74 分钟，启动器 68.4 MB，上游离线包 737.4 MB，产物 981.8 MB。本次改为 patch 增量应用后的首个成功构建。未在真实桌面版上验证。"
     }
   ]
 }

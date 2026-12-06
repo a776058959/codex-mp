@@ -837,6 +837,7 @@ jobs:
 
       - name: 提交
         run: |
+          set -e
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
@@ -849,10 +850,35 @@ jobs:
           done
 
           if [ "$CHANGED" -eq 0 ]; then
-            echo "无变化"
+            echo "无变化，跳过提交"
             exit 0
           fi
 
+          # 记录提交，先 rebase 到远端最新再 push。
+          #
+          # 之前是 commit 完直接 push，只要构建期间有人（或另一个 run）动过 main，
+          # 就会 ! [rejected] main -> main (fetch first) 失败。run #5 就是这么挂的：
+          # 编译跑了 74 分钟，期间 main 上多了一个无关提交，记录没写进去。
+          #
+          # 这里只 rebase 我们自己的记录文件，冲突时明确报错而不是静默覆盖。
           MSG="chore: 记录 ${{ needs.resolve.outputs.tag }} 编译结果（${{ needs.build.result }}）"
           git commit -m "$MSG"
-          git push
+
+          for attempt in 1 2 3; do
+            echo "--- push 尝试 $attempt ---"
+            if git push origin HEAD:main 2>&1; then
+              echo "✓ 已推送"
+              exit 0
+            fi
+            echo "推送被拒，拉取远端后重试"
+            git fetch origin main
+            if ! git rebase origin/main; then
+              echo "::error::rebase 冲突，记录文件与远端改动冲突，需要人工处理"
+              git rebase --abort || true
+              exit 1
+            fi
+            sleep 3
+          done
+
+          echo "::error::三次推送均失败"
+          exit 1

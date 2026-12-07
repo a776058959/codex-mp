@@ -1,21 +1,27 @@
 --- a/codex-rs/app-server/src/request_processors/thread_processor.rs
 +++ b/codex-rs/app-server/src/request_processors/thread_processor.rs
-@@ -1386,6 +1386,18 @@
+@@ -1386,6 +1386,24 @@
              .transpose()?;
          let environment_requests =
              resolve_turn_environment_requests(self.thread_manager.as_ref(), environments)?;
 +        // [MULTI-PROVIDER] The desktop picker hands back the catalog slug but no provider, so a
 +        // thread started on an "apigoto/..." entry would otherwise be pinned to the default
-+        // provider for its whole life. Recover ownership from the slug tag; an explicit
-+        // request.model_provider still takes precedence when it is supplied.
-+        let model_provider = model_provider.or_else(|| {
-+            let slug = model.as_deref()?;
++        // provider for its whole life.
++        //
++        // The slug tag wins over the shell's model_provider. The shell pins model_provider to
++        // whichever provider the session was created with and never updates it on a picker
++        // change (observed: settings carry model="opencode-go/..." with
++        // model_provider_id="commandcode"). Letting that stale value win made every
++        // cross-provider switch keep talking to the original vendor. An explicit value is only
++        // used when the slug carries no prefix we know.
++        let slug_provider = model.as_deref().and_then(|slug| {
 +            let (prefix, _) = slug.split_once('/')?;
 +            self.config
 +                .model_providers
 +                .contains_key(prefix)
 +                .then(|| prefix.to_string())
 +        });
++        let model_provider = slug_provider.or(model_provider);
          let mut typesafe_overrides = self.build_thread_config_overrides(
              model,
              model_provider,

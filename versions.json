@@ -32,7 +32,7 @@
       "kernelSha256": "4a8f3a048597ab0dec90acd4",
       "kernelBytes": 374077952,
       "buildSource": "github-actions",
-      "verifiedAt": "2026-12-06",
+      "verifiedAt": "2026-12-07",
       "status": "verified",
       "note": "CI 首次完整跑通（run #5）：编译 74 分钟，启动器 68.4 MB，上游离线包 737.4 MB，产物 981.8 MB。本次改为 patch 增量应用后的首个成功构建。未在真实桌面版上验证。"
     }

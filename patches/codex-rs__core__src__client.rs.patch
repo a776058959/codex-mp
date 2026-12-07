@@ -101,5 +101,6 @@
 +            .retarget_from_slug(&model_info.slug)
 +            .unwrap_or_else(|| model_info.slug.clone());
          let request = ResponsesApiRequest {
-             model: model_info.slug.clone(),
+-            model: model_info.slug.clone(),
++            model: effective_model,
              input,

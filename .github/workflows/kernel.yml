@@ -16,7 +16,7 @@ on:
         required: true
         default: 'rust-v0.171.0-alpha.13.2'
       dry_run:
-        description: '只验证克隆与 overlay 覆盖，不编译'
+        description: '只验证克隆与补丁应用，不编译'
         type: boolean
         default: false
 
@@ -71,32 +71,46 @@ jobs:
           if (-not (Test-Path "src/codex-rs")) { throw "克隆后没有 codex-rs 目录" }
           Write-Host "克隆完成"
 
-      - name: 应用 overlay 并检查冲突
+      - name: 应用补丁
         shell: pwsh
         run: |
-          $overlay = Resolve-Path overlay
-          $conflict = @()
-          $count = 0
-          Get-ChildItem overlay -Recurse -Filter *.rs | ForEach-Object {
-            $rel = $_.FullName.Substring($overlay.Path.Length).TrimStart('\','/')
-            $target = Join-Path "src" $rel
-            if (-not (Test-Path (Split-Path -Parent $target))) {
-              $conflict += "目标目录不存在（上游可能重构了）: $rel"
-            }
-            Copy-Item $_.FullName $target -Force
-            $count++
-            Write-Host "  覆盖 $rel"
+          # 与 release.yml 同一套逻辑：只应用我们自己的改动片段，不整文件覆盖。
+          $patchDir = Resolve-Path patches
+          $files = Get-ChildItem $patchDir -Filter *.patch | Sort-Object Name
+          if ($files.Count -eq 0) {
+            Write-Host "::error::patches 目录里没有 .patch 文件"
+            exit 1
           }
-          if ($conflict.Count -gt 0) {
-            $conflict | ForEach-Object { Write-Host "::error::$_" }
-            throw "overlay 与上游结构不匹配，停止编译"
-          }
-          Write-Host "overlay 覆盖完成（$count 个文件）"
 
+          $fail = @()
+          foreach ($p in $files) {
+            $check = git apply --check -p1 --directory=src $p.FullName 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              $fail += "$($p.Name): $($check -join ' ')"
+              continue
+            }
+            git apply -p1 --directory=src $p.FullName 2>&1 | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+              $fail += "$($p.Name): apply 失败"
+              continue
+            }
+            $hunks = (Select-String -Path $p.FullName -Pattern '^@@').Count
+            Write-Host "  应用 $($p.Name)  ($hunks 段)"
+          }
+
+          if ($fail.Count -gt 0) {
+            $fail | ForEach-Object { Write-Host "::error::补丁应用失败 $_" }
+            Write-Host ""
+            Write-Host "上游改动了补丁涉及的同一段代码，需要重新对上游打补丁。"
+            Write-Host "本地做法：把上游对应文件放到 _up174/，改好后用 git diff 重新生成 patches/"
+            throw "补丁应用失败，停止编译"
+          }
+
+          Write-Host "补丁全部应用完成（$($files.Count) 个）"
       - name: 干跑到此为止
         if: inputs.dry_run
         shell: pwsh
-        run: Write-Host "dry_run=true，跳过编译。已确认：tag 存在 + 克隆成功 + overlay 无冲突"
+        run: Write-Host "dry_run=true，跳过编译。已确认：tag 存在 + 克隆成功 + 补丁可干净应用"
 
       - name: 编译 codex-cli
         if: ${{ !inputs.dry_run }}

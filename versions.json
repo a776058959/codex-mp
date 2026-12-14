@@ -35,6 +35,18 @@
       "verifiedAt": "2026-12-13",
       "status": "verified",
       "note": "CI 首次完整跑通（run #5）：编译 74 分钟，启动器 68.4 MB，上游离线包 737.4 MB，产物 981.8 MB。本次改为 patch 增量应用后的首个成功构建。未在真实桌面版上验证。"
+    },
+    {
+      "offlineVersion": "26.1209.5187.0",
+      "msixEtag": "0x8DF58E69BEB3536",
+      "codexTag": "rust-v0.177.4",
+      "kernelVersion": "codex-cli 0.177.4",
+      "kernelSha256": "",
+      "kernelBytes": 0,
+      "buildSource": "github-actions",
+      "verifiedAt": "2026-12-14",
+      "status": "untested",
+      "note": "由 CI 编译产出，未在真实桌面版上验证。验证通过后把 status 改成 verified 并补 kernelSha256。"
     }
   ]
 }

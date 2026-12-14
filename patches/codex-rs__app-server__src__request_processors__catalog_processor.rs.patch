@@ -1,6 +1,8 @@
+diff --git a/codex-rs/app-server/src/request_processors/catalog_processor.rs b/codex-rs/app-server/src/request_processors/catalog_processor.rs
+index 11db5b6..fce182b 100644
 --- a/codex-rs/app-server/src/request_processors/catalog_processor.rs
 +++ b/codex-rs/app-server/src/request_processors/catalog_processor.rs
-@@ -8,6 +8,36 @@
+@@ -8,6 +8,36 @@ use codex_utils_path_uri::PathConvention;
  use codex_utils_path_uri::PathUri;
  use futures::StreamExt;
  
@@ -37,21 +39,20 @@
  #[derive(Clone)]
  pub(crate) struct CatalogRequestProcessor {
      pub(super) outgoing: Arc<OutgoingMessageSender>,
-@@ -184,6 +214,72 @@
-             .current()
-             .await
-             .map_err(|err| config_load_error(&err))?;
-+
+@@ -200,6 +230,74 @@ impl CatalogRequestProcessor {
+                 }
+             }
+         };
 +        // [MULTI-PROVIDER] Merge the catalogs of every configured provider so the picker can
 +        // offer models from several vendors at once. A caller that asked for one provider keeps
 +        // the single-provider behaviour below.
-+        if params.model_provider.is_none() && active_config.model_providers.len() > 1 {
-+            let mut provider_ids: Vec<String> = active_config.model_providers.keys().cloned().collect();
++        if params.model_provider.is_none() && config.model_providers.len() > 1 {
++            let mut provider_ids: Vec<String> = config.model_providers.keys().cloned().collect();
 +            provider_ids.sort();
 +            // Put the active provider first so its (unprefixed, canonical) names win the dedup.
 +            if let Some(pos) = provider_ids
 +                .iter()
-+                .position(|id| id == &active_config.model_provider_id)
++                .position(|id| id == &config.model_provider_id)
 +            {
 +                let current = provider_ids.remove(pos);
 +                provider_ids.insert(0, current);
@@ -60,10 +61,13 @@
 +            let mut collected: Vec<codex_app_server_protocol::Model> = Vec::new();
 +            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
 +            for provider_id in provider_ids {
-+                let provider_config = match config_for_provider(&active_config, &provider_id) {
-+                    Ok(config) => config,
-+                    Err(_) => continue,
-+                };
++                let provider_config =
++                    match config_for_provider(&self.config_manager, Some(provider_id.as_str()))
++                        .await
++                    {
++                        Ok(config) => config,
++                        Err(_) => continue,
++                    };
 +                let manager = self.thread_manager.temporary_models_manager_for_config(
 +                    &provider_config,
 +                    &codex_models_manager::manager::ModelCatalogSettings::default(),
@@ -80,7 +84,7 @@
 +                        // "openai.gpt-x" and a bare "gpt-x"), and those models need official
 +                        // network access a third-party-only deployment cannot reach. Drop them by
 +                        // name so the picker only shows models the configured providers serve.
-+                        if active_config.model_provider_id != "openai"
++                        if config.model_provider_id != "openai"
 +                            && normalize_model_slug(&model.id).starts_with("gpt-")
 +                        {
 +                            continue;
@@ -107,6 +111,6 @@
 +                ));
 +            }
 +        }
-         let (config, models_manager) = match params.model_provider.as_deref() {
-             None => (active_config, active_models_manager),
-             Some(provider_id) => {
+         // Gate the same provider used by the catalog, including when its model cache is warm.
+         // Resolving credentials may refresh them, but explicit host policy prevents browser login.
+         if let Some(gateway) = codex_model_provider::create_model_provider(

@@ -1,6 +1,8 @@
+diff --git a/codex-rs/core/src/session/step_activation.rs b/codex-rs/core/src/session/step_activation.rs
+index a223582..ba8b9d8 100644
 --- a/codex-rs/core/src/session/step_activation.rs
 +++ b/codex-rs/core/src/session/step_activation.rs
-@@ -301,6 +301,55 @@
+@@ -336,6 +336,55 @@ impl Session {
              summary,
              service_tier,
          } = update;
@@ -54,5 +56,5 @@
 +            self.services.model_client.set_provider_override(override_provider);
 +        }
          let environments = environment_requests.map(|requests| {
-             requests
-                 .into_iter()
+             TurnEnvironmentSelection::select_all(requests, &self.services.selected_capability_roots)
+         });

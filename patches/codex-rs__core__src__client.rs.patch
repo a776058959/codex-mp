@@ -1,6 +1,8 @@
+diff --git a/codex-rs/core/src/client.rs b/codex-rs/core/src/client.rs
+index 621473d..a6c3413 100644
 --- a/codex-rs/core/src/client.rs
 +++ b/codex-rs/core/src/client.rs
-@@ -376,6 +376,19 @@
+@@ -389,6 +389,19 @@ pub struct ModelClient {
      // Resolved once when the session is created, like other session feature flags.
      api_key_cyber_access_programs: cyber_access_program::ApiKeyCyberAccessPrograms,
      required_cyber_access_programs: Option<Arc<cyber_access_program::RequiredCyberAccessPrograms>>,
@@ -20,7 +22,7 @@
  }
  
  /// A turn-scoped streaming session created from a [`ModelClient`].
-@@ -644,6 +657,59 @@
+@@ -679,6 +692,59 @@ pub(crate) struct RealtimeWebrtcCallStart {
  }
  
  impl ModelClient {
@@ -80,7 +82,7 @@
      #[allow(clippy::too_many_arguments)]
      /// Creates a new session-scoped `ModelClient`.
      ///
-@@ -727,6 +793,10 @@
+@@ -761,6 +827,10 @@ impl ModelClient {
              api_key_cyber_access_programs:
                  cyber_access_program::ApiKeyCyberAccessPrograms::UnsupportedProvider,
              required_cyber_access_programs: None,
@@ -91,10 +93,10 @@
          }
      }
  
-@@ -1383,6 +1453,11 @@
+@@ -1498,8 +1568,13 @@ impl ModelClient {
+                 }
              }
          }
-         let client_metadata = responses_metadata.client_metadata(include_internal);
 +        // [MULTI-PROVIDER] Retarget the client from the slug tag before the payload is built,
 +        // and send the bare model id: vendors reject a "<provider>/" prefix.
 +        let effective_model = self
@@ -104,3 +106,5 @@
 -            model: model_info.slug.clone(),
 +            model: effective_model,
              input,
+             tools,
+             tool_choice: "auto".to_string(),

@@ -250,7 +250,8 @@ function startMock(port, provider, models) {
         // -------------------------------------------------------- 断言 2：版本匹配
 
         const ua = init.result.userAgent || '';
-        const m = ua.match(/codex-mp-smoke\/([\d.]+-alpha\.\d+|[\d.]+)/);
+        // 预发布版本可能带点分补丁尾号（如 0.179.0-alpha.5.1），也可能不带（0.178.0-alpha.5 / 0.177.4）
+        const m = ua.match(/codex-mp-smoke\/(\d+(?:\.\d+)*(?:-[0-9A-Za-z.-]+)?)/);
         const actualVersion = m ? m[1] : null;
         if (EXPECT_VERSION) {
             check('内核版本与预期一致', actualVersion === EXPECT_VERSION,

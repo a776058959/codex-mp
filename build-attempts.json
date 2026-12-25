@@ -1,6 +1,6 @@
 {
-  "etag": "0x8DF5C9912716DB4",
-  "version": "26.1215.2850.0",
+  "etag": "0x8DF614B1C6697CB",
+  "version": "26.1218.6710.0",
   "count": 0,
   "skipped": false,
   "note": "编译失败计数。同一版本连续失败 3 次后跳过该版本，等官方出新版再试。成功一次即清空。2026-12-06 手动清零：前两次失败均为 overlay/patch 自身缺陷（E0599 旧版符号复活、E0609 悬空字段引用），非上游版本问题，不应消耗闸门额度。2026-12-14 再次清零：release #12 编译 0.177.1 时 catalog_processor / step_activation 两个 patch 因上游重构而失效，同属补丁未跟上上游，不计入闸门。2026-12-21 再次清零：26.1215.2850.0 / rust-v0.179.0-alpha.5.1 连续 3 次失败均为 client.rs.patch 第 4 个 hunk 上下文失效（上游删掉 `let client_metadata = responses_metadata.client_metadata(include_internal);`，改为带 &self.state.originator 的版本并在别处赋值），属补丁未跟上上游重构，不计入闸门。已按 0.179.0-alpha.5.1 重生成该 hunk，实测 client.rs.patch 干净应用、结果与手工修改版一致。"

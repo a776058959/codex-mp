@@ -71,6 +71,18 @@
       "verifiedAt": "2026-12-24",
       "status": "verified",
       "note": "由 CI 编译产出，未在真实桌面版上验证。验证通过后把 status 改成 verified 并补 kernelSha256。"
+    },
+    {
+      "offlineVersion": "26.1218.6710.0",
+      "msixEtag": "0x8DF614B1C6697CB",
+      "codexTag": "rust-v0.180.0-alpha.5.1",
+      "kernelVersion": "codex-cli 0.180.0-alpha.5.1",
+      "kernelSha256": "",
+      "kernelBytes": 0,
+      "buildSource": "github-actions",
+      "verifiedAt": "2026-12-25",
+      "status": "untested",
+      "note": "由 CI 编译产出，未在真实桌面版上验证。验证通过后把 status 改成 verified 并补 kernelSha256。"
     }
   ]
 }
